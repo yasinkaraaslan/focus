@@ -379,6 +379,27 @@ main :: () {
     }
 }
 
+action_open_in_terminal :: () {
+    path: string;
+    if project_dirs {
+        path = project_dirs[0].path;
+    } else {
+        path = get_working_directory_from_workspace(config.workspace.members);
+    }
+
+    if !path {
+        add_user_warning("No project directory is open", dismiss_in_seconds = 5);
+        return;
+    }
+
+    if !file_exists(path) || !is_directory(path) {
+        add_user_error("Couldn't open project directory %", path);
+        return;
+    }
+
+    platform_open_in_terminal(path);
+}
+
 handle_common_editor_action :: (action: Action_Editors, placement: Editor_Placement = .in_place, event: *Input.Event = null) -> handled: bool {
     if action == {
         case .quit;                                             defer_action_quit();                                return true;
@@ -399,6 +420,7 @@ handle_common_editor_action :: (action: Action_Editors, placement: Editor_Placem
         case .edit_current_theme;                               edit_current_theme(placement);                      return true;
 
         case .open_projects_directory;                          platform_open_in_explorer(projects_dir);            return true;
+        case .open_in_terminal;                                 action_open_in_terminal();                          return true;
         case .open_global_config;                               editors_open_global_config(placement);              return true;
         case .open_project_config;                              editors_open_project_config(placement);             return true;
         case .show_default_config;                              editors_show_default_config(placement);             return true;

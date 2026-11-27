@@ -246,6 +246,63 @@ platform_open_in_explorer :: (path: string, reveal := false) {
     ShellExecuteW(null, verb_wide, path_wide, null, null, 1);
 }
 
+platform_open_in_terminal :: (path: string) {
+    ShellExecuteW :: (hwnd: HWND, lpOperation: *u16, lpFile: *u16, lpParameters: *u16, lpDirectory: *u16, nShowCmd: s32) -> HINSTANCE #foreign shell32;
+
+    path_backslashes := copy_string(path,, allocator = temp);
+    path_overwrite_separators(path_backslashes, #char "\\");
+    if path_backslashes.count > 1 && ends_with(path_backslashes, "\\") && !ends_with(path_backslashes, ":\\") {
+        path_backslashes.count -= 1;
+    }
+
+    if config.settings.terminal_command {
+        command_string := replace(config.settings.terminal_command, "%s", path_backslashes,, allocator = temp);
+        arguments := break_command_into_strings(command_string);
+        defer array_reset(*arguments);
+        if arguments {
+            process: Process;
+            create_process(*process, ..arguments, working_directory = path_backslashes, kill_process_if_parent_exits = false);
+            return;
+        }
+    }
+
+    path_wide := utf8_to_wide(path_backslashes,, temp);
+    verb_wide := utf8_to_wide("open",, temp);
+
+    // Check Windows' Default Terminal Application setting (HKCU\Console\%%Startup\DelegationTerminal).
+    // If the user explicitly configured a non-Windows-Terminal default (e.g. Legacy ConHost or a 3rd-party terminal),
+    // launch cmd.exe so Windows delegates console creation to their registered default terminal.
+    // Otherwise (Windows Terminal or "Let Windows decide"), launch wt.exe so the user's default WT profile is used.
+    use_windows_terminal := true;
+    {
+        buffer: [256]u8;
+        size: DWORD = buffer.count - 1;
+        key   := "Console\\%%Startup\0";
+        value := "DelegationTerminal\0";
+        status := RegGetValueA(HKEY_CURRENT_USER, key.data, value.data, RRF_RT_REG_SZ, null, buffer.data, *size);
+        if status == 0 && size > 0 {
+            clsid := trim_right(to_string(buffer.data, size), "\0 ");
+            // {00000000-0000-0000-0000-000000000000} = "Let Windows decide"
+            // {E12CFF52-A866-4C77-9A90-F570A7AA2C6B} = Windows Terminal
+            if clsid && !equal_nocase(clsid, "{00000000-0000-0000-0000-000000000000}") && !equal_nocase(clsid, "{E12CFF52-A866-4C77-9A90-F570A7AA2C6B}") {
+                use_windows_terminal = false;
+            }
+        }
+    }
+
+    if use_windows_terminal {
+        wt_wide := utf8_to_wide("wt.exe",, temp);
+        wt_params := ifx ends_with(path_backslashes, "\\") then tprint("-d \"%\\\"", path_backslashes) else tprint("-d \"%\"", path_backslashes);
+        wt_params_wide := utf8_to_wide(wt_params,, temp);
+        result := ShellExecuteW(null, verb_wide, wt_wide, wt_params_wide, path_wide, 1);
+        if cast(s64) result > 32 return;
+    }
+
+    // Fallback to Command Prompt (hosted by the registered Default Terminal Application on Windows 11+)
+    cmd_wide := utf8_to_wide("cmd.exe",, temp);
+    ShellExecuteW(null, verb_wide, cmd_wide, null, path_wide, 1);
+}
+
 platform_path_equals :: inline (path_a: string, path_b: string) -> bool {
     return equal_nocase(path_a, path_b);
 }

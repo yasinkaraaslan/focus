@@ -256,6 +256,118 @@ platform_open_in_explorer :: (path: string, reveal := false) {
     XDG.open(path, reveal);
 }
 
+platform_open_in_terminal :: (path: string) {
+    if config.settings.terminal_command {
+        command_string := replace(config.settings.terminal_command, "%s", path,, allocator = temp);
+        arguments := break_command_into_strings(command_string);
+        defer array_reset(*arguments);
+
+        if arguments {
+            XDG.launch(path, ..arguments);
+            return;
+        }
+    }
+
+    find_executable_in_path :: (name: string) -> bool {
+        if !name return false;
+        if contains(name, #char "/") {
+            return access(temp_c_string(name), X_OK) == 0;
+        }
+
+        path_env := getenv("PATH");
+        if !path_env return false;
+
+        for directory : split(to_string(path_env), ":",, allocator = temp) {
+            if !directory continue;
+            candidate := tprint("%/%", trim_right(directory, "/"), name);
+            if access(temp_c_string(candidate), X_OK) == 0 return true;
+        }
+        return false;
+    }
+
+    try_launch_terminal :: (executable_name: string, directory_path: string) -> bool {
+        if !find_executable_in_path(executable_name) return false;
+
+        if executable_name == {
+            case "xdg-terminal-exec";
+                return XDG.launch(directory_path, executable_name, tprint("--dir=%", directory_path));
+            case "ptyxis";
+                return XDG.launch(directory_path, executable_name, "--new-window", tprint("--working-directory=%", directory_path));
+            case "gnome-terminal"; #through;
+            case "kgx"; #through;
+            case "xfce4-terminal"; #through;
+            case "mate-terminal"; #through;
+            case "tilix"; #through;
+            case "terminator"; #through;
+            case "ghostty"; #through;
+            case "foot";
+                return XDG.launch(directory_path, executable_name, tprint("--working-directory=%", directory_path));
+            case "konsole"; #through;
+            case "qterminal";
+                return XDG.launch(directory_path, executable_name, "--workdir", directory_path);
+            case "alacritty";
+                return XDG.launch(directory_path, executable_name, "--working-directory", directory_path);
+            case "kitty";
+                return XDG.launch(directory_path, executable_name, "--directory", directory_path);
+            case "wezterm";
+                return XDG.launch(directory_path, executable_name, "start", "--cwd", directory_path);
+            case;
+                return XDG.launch(directory_path, executable_name);
+        }
+    }
+
+    terminal_env := getenv("TERMINAL");
+    if terminal_env {
+        arguments := break_command_into_strings(to_string(terminal_env));
+        defer array_reset(*arguments);
+        if arguments && find_executable_in_path(arguments[0]) {
+            if XDG.launch(path, ..arguments) return;
+        }
+    }
+
+    if try_launch_terminal("xdg-terminal-exec", path)   return;
+    if try_launch_terminal("x-terminal-emulator", path) return;
+
+    desktop_env := getenv("XDG_CURRENT_DESKTOP");
+    if desktop_env {
+        desktop := to_string(desktop_env);
+        if contains_nocase(desktop, "KDE")   && try_launch_terminal("konsole", path)        return;
+        if contains_nocase(desktop, "GNOME") {
+            if try_launch_terminal("ptyxis", path)         return;
+            if try_launch_terminal("kgx", path)            return;
+            if try_launch_terminal("gnome-terminal", path) return;
+        }
+        if contains_nocase(desktop, "XFCE")  && try_launch_terminal("xfce4-terminal", path) return;
+        if contains_nocase(desktop, "MATE")  && try_launch_terminal("mate-terminal", path)  return;
+        if contains_nocase(desktop, "LXQt")  && try_launch_terminal("qterminal", path)      return;
+    }
+
+    fallback_terminals :: string.[
+        "ptyxis",
+        "gnome-terminal",
+        "kgx",
+        "konsole",
+        "xfce4-terminal",
+        "mate-terminal",
+        "qterminal",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "ghostty",
+        "foot",
+        "tilix",
+        "terminator",
+        "urxvt",
+        "st",
+        "xterm",
+    ];
+    for fallback_terminals {
+        if try_launch_terminal(it, path) return;
+    }
+
+    add_user_error("Couldn't find a terminal emulator to open. You can configure one with 'terminal_command' in the [[settings]] config section.");
+}
+
 platform_path_equals :: inline (path_a: string, path_b: string) -> bool {
     return path_a == path_b;
 }

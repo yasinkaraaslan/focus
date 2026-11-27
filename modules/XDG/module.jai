@@ -149,6 +149,11 @@ open :: (path: string, reveal_in_explorer := false) -> bool {
     return false;
 }
 
+launch :: (working_directory: string, args: ..string) -> bool {
+    process := get_child_process_slot();
+    return create_process(process, ..args, working_directory = working_directory);
+}
+
 reap_child_processes :: () {
     empty := 0;
     for * unreaped_children {

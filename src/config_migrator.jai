@@ -594,6 +594,7 @@ ADDED_SETTINGS :: Added_Setting.[
     .{ 29, "respect_gitignore",                                  "false" },
     .{ 30, "relative_line_numbers",                              "false" },
     .{ 31, "auto_indent_closing_brackets",                        "true" },
+    .{ 33, "terminal_command",                                    "# optional custom terminal command (use %s for the directory path); leave empty to use the system default" },
 ];
 
 RENAMED_SETTINGS :: Renamed_Setting.[
@@ -794,6 +795,7 @@ ADDED_KEYBINDS :: Added_Keybind.[
     .{ 26, "editors", "word_completion_subword",                    "Ctrl-R",                       "Cmd-R"},
 
     .{ 32, "editors", "go_to_definition",                          "F12",                          "F12" },
+    .{ 33, "common",  "open_in_terminal",                          "Ctrl-`",                       "Ctrl-`" },
 ];
 
 RENAMED_KEYBINDS :: Renamed_Keybind.[
@@ -1421,6 +1423,7 @@ Ctrl-6                      switch_to_pane_6
 Ctrl-7                      switch_to_pane_7
 Ctrl-8                      switch_to_pane_8
 Ctrl-9                      switch_to_pane_9
+Ctrl-`                      open_in_terminal
 
 [[settings]]
 
@@ -1484,6 +1487,7 @@ vim_mode:                                        false  # enable basic Vim Norma
 respect_gitignore:                               false
 relative_line_numbers:                           false
 auto_indent_closing_brackets:                    true
+terminal_command:                                # optional custom terminal command (use %s for the directory path); leave empty to use the system default
 
 FOCUS_CONFIG
 
@@ -1578,6 +1582,7 @@ Ctrl-6                      switch_to_pane_6
 Ctrl-7                      switch_to_pane_7
 Ctrl-8                      switch_to_pane_8
 Ctrl-9                      switch_to_pane_9
+Ctrl-`                      open_in_terminal
 
 [[settings]]
 
@@ -1640,6 +1645,7 @@ vim_mode:                                        false  # enable basic Vim Norma
 respect_gitignore:                               false
 relative_line_numbers:                           false
 auto_indent_closing_brackets:                    true
+terminal_command:                                # optional custom terminal command (use %s for the directory path); leave empty to use the system default
 
 FOCUS_CONFIG
 
@@ -1716,6 +1722,7 @@ Ctrl-6                      switch_to_pane_6
 Ctrl-7                      switch_to_pane_7
 Ctrl-8                      switch_to_pane_8
 Ctrl-9                      switch_to_pane_9
+Ctrl-`                      open_in_terminal
 
 [[settings]]
 respect_gitignore: false  # opt in to .gitignore filtering
@@ -2035,6 +2042,7 @@ vim_mode:                                        false  # enable basic Vim Norma
 respect_gitignore:                               false
 relative_line_numbers:                           false
 auto_indent_closing_brackets:                    true
+terminal_command:                                # optional custom terminal command (use %s for the directory path); leave empty to use the system default
 
 [[keymap]]
 # ...
@@ -2331,6 +2339,7 @@ Ctrl-6                      switch_to_pane_6
 Ctrl-7                      switch_to_pane_7
 Ctrl-8                      switch_to_pane_8
 Ctrl-9                      switch_to_pane_9
+Ctrl-`                      open_in_terminal
 
 FOCUS_CONFIG
 
@@ -2434,6 +2443,7 @@ Ctrl-6                      switch_to_pane_6
 Ctrl-7                      switch_to_pane_7
 Ctrl-8                      switch_to_pane_8
 Ctrl-9                      switch_to_pane_9
+Ctrl-`                      open_in_terminal
 
 [search dialog]
 Enter                       open_entry

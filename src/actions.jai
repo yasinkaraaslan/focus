@@ -38,6 +38,7 @@ ACTIONS_COMMON :: string.[
     "choose_language",
 
     "open_projects_directory",
+    "open_in_terminal",
     "open_global_config",
     "open_project_config",
     "show_default_config",
@@ -185,6 +186,7 @@ ACTIONS_EDITORS :: #run arrays_concat(ACTIONS_COMMON, string.[
     "save_as",
     "save_all",
     "open_file_directory",
+    "open_file_directory_in_terminal",
     "move_current_file",
     "delete_current_file",
     "toggle_comment",

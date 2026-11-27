@@ -137,6 +137,20 @@ platform_open_in_explorer :: (path: string, reveal := false) {
     else      run_command("open", path);
 }
 
+platform_open_in_terminal :: (path: string) {
+    if config.settings.terminal_command {
+        command_string := replace(config.settings.terminal_command, "%s", path,, allocator = temp);
+        arguments := break_command_into_strings(command_string);
+        defer array_reset(*arguments);
+        if arguments {
+            process: Process;
+            create_process(*process, ..arguments, working_directory = path);
+            return;
+        }
+    }
+    run_command("open", "-a", "Terminal", path);
+}
+
 platform_path_equals :: inline (path_a: string, path_b: string) -> bool {
     return path_a == path_b;
 }

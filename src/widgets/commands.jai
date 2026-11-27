@@ -130,6 +130,7 @@ base_commands := #run -> [] Command {
         cmd( "Close Project",                     .close_project,                    .None   ),
         cmd( "Reload Workspace",                  .reload_workspace,                 .None   ),
         cmd( "Open Directory With Project Files", .open_projects_directory,          .None   ),
+        cmd( "Open In Terminal",                  .open_in_terminal,                 .None   ),
         cmd( "Open Project Config",               .open_project_config,              .None   ),
         cmd( "Open Global Config",                .open_global_config,               .None   ),
         cmd( "Show Default Config (readonly)",    .show_default_config,              .None   ),
@@ -171,6 +172,7 @@ base_commands := #run -> [] Command {
         cmd( "Save All",                          .save_all,                         .Single ),
 
         cmd( "Open File Directory",               .open_file_directory,              .Single ),
+        cmd( "Open File Directory In Terminal",   .open_file_directory_in_terminal,  .Single ),
 
         cmd( "Move Current File",                 .move_current_file,                .Single ),
         cmd( "Delete Current File",               .delete_current_file,              .Single ),

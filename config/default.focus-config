@@ -105,6 +105,7 @@ closing_last_editor_in_pane_should_close_pane:      true
 closing_last_editor_should_exit_program:            false
 
 line_endings:                                       preserve  # options: lf, crlf, preserve
+terminal_command:                                   # optional custom terminal command (use %s for the directory path); leave empty to use the system default
 
 # NOTE: some settings can be specified for a subset of files, based on their language or a wildcard,
 # for example:
@@ -347,6 +348,7 @@ Escape                      escape  # combines close_dialog and remove_additiona
 Ctrl-Shift-L                toggle_expand
 
 Ctrl-Shift-B                toggle_build_panel
+Ctrl-`                      open_in_terminal
 
 F11                         toggle_fullscreen
 
