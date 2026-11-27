@@ -1330,6 +1330,7 @@ find_or_create_buffer :: (path: string, index_definitions := false) -> buffer_id
     buffer.indentation.size = 0;
 
     if index_definitions && buffer.lang == .Jai then refresh_jai_definition_index(buffer);
+    if index_definitions && buffer.lang == .C then refresh_c_definition_index(buffer);
 
     return buffer_id, true;
 }
@@ -1627,6 +1628,7 @@ free_buffer :: (using buffer: *Buffer) {
     array_free(jai_definitions.scopes);
     array_free(jai_definitions.loads);
     array_free(jai_definitions.imports);
+    array_free(c_definitions.symbols);
 
     for * undos deinit(it);
     for * redos deinit(it);
@@ -1897,6 +1899,7 @@ Buffer :: struct {
     content_lock: Mutex;  // must hold while modifying content (or reading in a non-main thread)
     content_revision: u64;
     jai_definitions: Jai_Definition_Index;
+    c_definitions: C_Definition_Index;
 
     file: File_Info;
 

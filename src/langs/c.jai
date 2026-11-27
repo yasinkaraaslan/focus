@@ -29,6 +29,7 @@ tokenize_c :: (using buffer: *Buffer, start_offset := -1, count := -1) -> [] Buf
 }
 
 get_next_c_token :: get_next_token;  // export for indent tokenization
+C_Token :: Token;
 
 #scope_file
 
@@ -282,29 +283,21 @@ parse_string_literal :: (using tokenizer: *Tokenizer, token: *Token) {
 
 parse_char_literal :: (using tokenizer: *Tokenizer, token: *Token) {
     token.type = .char_literal;
+    t += 1;
 
-    escape_seen := false;
-
-    t += 1; //
-    if t >= max_t || t.* == #char "\n" return;
-
-    if t.* == #char "\\" {
-      escape_seen = true;
-      t += 1;
-      if t >= max_t || t.* == #char "\n" return;
+    if t < max_t && t.* == #char "'" {
+        token.type = .invalid;
+        t += 1;
+        return;
     }
 
-    if t.* == #char "'" && !escape_seen {
-      // not escaped single quote without a character
-      token.type = .invalid;
-      t += 1; // the invalid '
-      return;
+    // Escape sequences and multibyte characters can span several bytes.
+    while t < max_t && t.* != #char "\n" {
+        char := t.*;
+        t += 1;
+        if char == #char "'" return;
+        if char == #char "\\" && t < max_t then t += 1;
     }
-
-    t += 1; // the char
-    if t >= max_t || t.* == #char "\n" return;
-
-    t += 1; // ending '
 }
 
 parse_slash_or_comment :: (using tokenizer: *Tokenizer, token: *Token) {

@@ -2,63 +2,8 @@
 #add_context current_buffer_id := -1;  // used in edit notifications when there's no editor set
 
 editors_handle_event :: (event: Input.Event) -> handled: bool {
-    mods := event.modifier_flags;
     editor, buffer := get_active_editor_and_buffer();
-
-    if editor && editor.search_bar.active && editor.search_bar.mode == .vim {
-        if event.type == .KEYBOARD && event.key_pressed {
-            return vim_search_handle_event(editor, buffer, event);
-        }
-    }
-
-    if config.settings.vim_mode && editor && !editor.search_bar.active {
-        if event.type == .TEXT_INPUT && editor.vim.mode != .Insert {
-            if vim_is_find(editor.vim.prefix) then vim_handle_char(editor, buffer, event.utf32);
-            return true;
-        }
-        if event.type == .KEYBOARD && event.key_pressed {
-            ctrl_only := mods.packed == Mods.{ctrl_pressed = true}.packed;
-            if event.key_code == .ESCAPE || (ctrl_only && event.key_code == #char "[") {
-                vim_enter_normal(editor, buffer);
-                return true;
-            }
-
-            if vim_is_find(editor.vim.prefix) && event.text_input_count == 0 &&
-               event.key_code != .SHIFT && event.key_code != .CTRL && event.key_code != .ALT && event.key_code != .CMD {
-                if event.key_code == .TAB {
-                    vim_handle_char(editor, buffer, #char "\t");
-                    return true;
-                }
-                if event.key_code == .ENTER || event.key_code == .NUMPAD_ENTER || event.key_code == .BACKSPACE {
-                    // A non-text target must not fall through to an editing shortcut.
-                    vim_handle_char(editor, buffer, #char "\n");
-                    return true;
-                }
-                vim_clear_command(editor);
-                editor.vim.repeat.recording = false;
-            }
-
-            if editor.vim.mode != .Insert {
-                if ctrl_only {
-                    if vim_handle_control(editor, buffer, event.key_code) return true;
-                }
-                if !mods.ctrl_pressed && !mods.alt_pressed && !mods.cmd_meta_pressed &&
-                   (event.key_code == .ENTER || event.key_code == .NUMPAD_ENTER) {
-                    vim_handle_char(editor, buffer, #char "\n");
-                    return true;
-                }
-
-                if !mods.ctrl_pressed && !mods.alt_pressed && !mods.cmd_meta_pressed {
-                    if vim_is_find(editor.vim.prefix) return false;
-                    char := vim_command_char(event.key_code, mods.shift_pressed);
-                    if char {
-                        vim_handle_char(editor, buffer, char);
-                        return true;
-                    }
-                }
-            }
-        }
-    }
+    if editor && vim_handle_event(editor, buffer, event) return true;
 
     if event.type == {
         case .KEYBOARD;
@@ -212,7 +157,7 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
         editor_action := map_event_to_action(event, Action_Editors);
         if editor_action == {
             // Actions which act differently in this context
-            case .select_all_occurrences;           select_all_occurrences(editor, buffer, to_string(input.text)); close_search_bar(editor); return true;
+            case .select_all_occurrences;           select_all_occurrences(editor, buffer, to_string(input.text)); close_search_bar(editor); organise_cursors(editor); vim_sync_selection(editor, buffer); return true;
 
 
             // Actions which close the search bar
@@ -446,6 +391,15 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
         maybe_make_temporary_editor_permanent();
     }
     organise_cursors(editor);  // sort and maybe merge overlapping cursors
+
+    if config.settings.vim_mode && editor.vim.mode != .Insert {
+        if action == .select_word_or_create_another_cursor ||
+           action == .select_all_occurrences ||
+           action == .revert_select_word_or_create_another_cursor ||
+           action == .move_selection_to_next_word {
+            vim_sync_selection(editor, buffer);
+        }
+    }
 
     if editor.cursor_moved {
         if !enabled_whole_words then editor.search_whole_words = false;
@@ -2645,7 +2599,15 @@ make_editor_active :: (editor_id: s64) {
     }
 
     assert(editor_id < open_editors.count, "Trying to activate editor using an invalid editor id: % (max is %)", editor_id, open_editors.count - 1);
-    if editors.last_active_editor_id != editor_id then cursors_start_blinking();
+    prev_editor_id := editors.last_active_editor_id;
+    switched := prev_editor_id != editor_id;
+    if switched {
+        if config.settings.vim_mode && prev_editor_id >= 0 && prev_editor_id < open_editors.count {
+            prev_editor, prev_buffer := get_editor_and_buffer(prev_editor_id);
+            vim_reset_to_normal(prev_editor, prev_buffer);
+        }
+        cursors_start_blinking();
+    }
     editors.last_active_editor_id = editor_id;
 
     if is_build_panel(editor_id) {
@@ -2671,6 +2633,9 @@ make_editor_active :: (editor_id: s64) {
     }
 
     editor, buffer := get_editor_and_buffer(editor_id);
+    if switched && config.settings.vim_mode {
+        vim_reset_to_normal(editor, buffer);
+    }
     update_window_title(editor.buffer_id);
     update_most_recent_buffers(editor.buffer_id);
     maybe_detect_and_set_indentation(buffer);

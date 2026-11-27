@@ -1,6 +1,6 @@
 // Apply the source graph to workspace matches after lexical lookup. It is
 // built from the indexes refreshed during the candidate scan.
-filter_jai_workspace_definitions :: (candidates: *[..] Jai_Definition_Location, origin_id: s64) {
+filter_jai_workspace_definitions :: (candidates: *[..] Definition_Location, origin_id: s64) {
     if !candidates return;
 
     graph := build_jai_load_graph();
@@ -13,7 +13,7 @@ filter_jai_workspace_definitions :: (candidates: *[..] Jai_Definition_Location, 
     origin_module := find_jai_module_path(*graph.paths, origin_path);
 
     relevant_match := false;
-    visible: [..] Jai_Definition_Location;
+    visible: [..] Definition_Location;
     visible.allocator = temp;
     kept := 0;
     for candidate : candidates.* {

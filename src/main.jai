@@ -1076,6 +1076,7 @@ focus_allocator: Allocator;
 #load "langs/jai.jai";
 #load "langs/jai_navigation.jai";
 #load "langs/c.jai";
+#load "langs/c_navigation.jai";
 #load "langs/cpp.jai";
 #load "langs/css.jai";
 #load "langs/csharp.jai";

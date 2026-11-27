@@ -123,6 +123,7 @@ history_reopen_editor_and_set_cursor :: (editor_id: s64, new_cursor: Cursor) {
     cursor := leave_only_main_cursor(editor);
     cursor.* = new_cursor;
     put_cursor_in_valid_spot(cursor, buffer);
+    vim_reset_to_normal(editor, buffer, preserve_cursor = true);
 
     last_seen_cursor = .{ editor_id = editor_id, pos = cursor.pos, sel = cursor.sel };
 

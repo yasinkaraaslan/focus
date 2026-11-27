@@ -1,6 +1,6 @@
 go_to_definition :: (editor: *Editor, buffer: *Buffer) {
-    if buffer.lang != .Jai {
-        add_user_warning("Go to definition is available for Jai files.", dismiss_in_seconds = 3);
+    if buffer.lang != .Jai && buffer.lang != .C {
+        add_user_warning("Go to definition is available for Jai and C files.", dismiss_in_seconds = 3);
         return;
     }
     if !workspace_scan_complete {
@@ -9,26 +9,43 @@ go_to_definition :: (editor: *Editor, buffer: *Buffer) {
     }
 
     position := get_main_cursor(editor).pos;
-    span, qualified := jai_identifier_at(to_string(buffer.bytes), position,
-                                        include_right_edge = !config.settings.vim_mode || editor.vim.mode == .Insert);
-    if span.start == span.end {
-        add_user_warning("Place the cursor on a Jai identifier.", dismiss_in_seconds = 3);
-        return;
-    }
-    if qualified {
-        add_user_warning("Go to definition for qualified Jai names is unavailable.", dismiss_in_seconds = 3);
-        return;
-    }
+    include_right_edge := !config.settings.vim_mode || editor.vim.mode == .Insert;
+    source := to_string(buffer.bytes);
+    name: string;
+    candidates: [] Definition_Location;
 
-    name := get_range_as_string(buffer, span);
-    candidates := find_jai_definitions(editor.buffer_id, name, span.start);
+    if buffer.lang == .C {
+        span, tag, member := c_identifier_at(source, position, include_right_edge);
+        if span.start == span.end {
+            add_user_warning("Place the cursor on a C identifier.", dismiss_in_seconds = 3);
+            return;
+        }
+        if member {
+            add_user_warning("Go to definition for C struct and union members is unavailable.", dismiss_in_seconds = 3);
+            return;
+        }
+        name = get_range_as_string(buffer, span);
+        candidates = find_c_definitions(editor.buffer_id, name, tag, span.start);
+    } else {
+        span, qualified := jai_identifier_at(source, position, include_right_edge);
+        if span.start == span.end {
+            add_user_warning("Place the cursor on a Jai identifier.", dismiss_in_seconds = 3);
+            return;
+        }
+        if qualified {
+            add_user_warning("Go to definition for qualified Jai names is unavailable.", dismiss_in_seconds = 3);
+            return;
+        }
+        name = get_range_as_string(buffer, span);
+        candidates = find_jai_definitions(editor.buffer_id, name, span.start);
+    }
     if !candidates {
         add_user_warning("No definition found for '%'.", name, dismiss_in_seconds = 3);
         return;
     }
 
     if candidates.count == 1 {
-        jump_to_jai_definition(candidates[0], .in_place);
+        jump_to_definition(candidates[0], .in_place);
     } else {
         array_reset_keeping_memory(*definition_dialog.candidates);
         array_add(*definition_dialog.candidates, ..candidates);
@@ -36,14 +53,15 @@ go_to_definition :: (editor: *Editor, buffer: *Buffer) {
     }
 }
 
-Jai_Definition_Location :: struct {
+Definition_Location :: struct {
     buffer_id: s64;
     offset: s32;
     revision: u64;
+    lang: Buffer.Lang;
 }
 
-find_jai_definitions :: (origin_id: s64, name: string, position: s32) -> [] Jai_Definition_Location /* temp */ {
-    candidates: [..] Jai_Definition_Location;
+find_jai_definitions :: (origin_id: s64, name: string, position: s32) -> [] Definition_Location /* temp */ {
+    candidates: [..] Definition_Location;
     candidates.allocator = temp;
 
     origin := *open_buffers[origin_id];
@@ -63,7 +81,7 @@ find_jai_definitions :: (origin_id: s64, name: string, position: s32) -> [] Jai_
             candidates.count = 0;
             nearest_depth = scope.depth;
         }
-        array_add(*candidates, .{origin_id, declaration.name.start, origin.content_revision});
+        array_add(*candidates, .{origin_id, declaration.name.start, origin.content_revision, .Jai});
     }
     if candidates return candidates;
 
@@ -85,13 +103,13 @@ Definition_Dialog :: struct {
     using #as generic_dialog: Generic_Choice_Dialog(Definition_Entry);
     generic_dialog.global_widget_id = .definition_dialog;
     generic_dialog.refresh_entries = refresh_definition_entries;
-    generic_dialog.open_entry = open_selected_jai_definition;
-    candidates: [..] Jai_Definition_Location;
+    generic_dialog.open_entry = open_selected_definition;
+    candidates: [..] Definition_Location;
 }
 
 Definition_Entry :: struct {
     name: string;
-    location: Jai_Definition_Location;
+    location: Definition_Location;
 }
 
 definition_dialog: Definition_Dialog;
@@ -106,21 +124,21 @@ deinit_definition_dialog :: () {
 
 #scope_file
 
-add_jai_file_definitions :: (candidates: *[..] Jai_Definition_Location, id: s64, name: string, only_private := false) {
+add_jai_file_definitions :: (candidates: *[..] Definition_Location, id: s64, name: string, only_private := false) {
     buffer := *open_buffers[id];
 
     for declaration : buffer.jai_definitions.symbols {
         if declaration.scope || declaration.file_private != only_private continue;
         if !jai_names_equal(get_range_as_string(buffer, declaration.name), name) continue;
-        array_add(candidates, Jai_Definition_Location.{id, declaration.name.start, buffer.content_revision});
+        array_add(candidates, Definition_Location.{id, declaration.name.start, buffer.content_revision, .Jai});
     }
 }
 
-definition_location_is_current :: (location: Jai_Definition_Location) -> bool {
-    if location.buffer_id >= open_buffers.count return false;
+definition_location_is_current :: (location: Definition_Location) -> bool {
+    if location.buffer_id < 0 || location.buffer_id >= open_buffers.count return false;
 
     buffer := *open_buffers[location.buffer_id];
-    return buffer.lang == .Jai && buffer.content_revision == location.revision &&
+    return buffer.lang == location.lang && buffer.content_revision == location.revision &&
            (!buffer.deleted || buffer.modified);
 }
 
@@ -152,16 +170,16 @@ refresh_definition_entries :: (filter: Fuzzy_Filter) {
     }
 }
 
-open_selected_jai_definition :: (placement: Editor_Placement) {
+open_selected_definition :: (placement: Editor_Placement) {
     using definition_dialog;
     if selected < 0 || selected >= filtered.count return;
 
     location := filtered[selected].location;
     hide_dialog(definition_dialog);
-    jump_to_jai_definition(location, placement);
+    jump_to_definition(location, placement);
 }
 
-jump_to_jai_definition :: (location: Jai_Definition_Location, placement: Editor_Placement) {
+jump_to_definition :: (location: Definition_Location, placement: Editor_Placement) {
     if !definition_location_is_current(location) {
         add_user_warning("The definition changed. Run go to definition again.", dismiss_in_seconds = 3);
         return;
@@ -194,14 +212,7 @@ jump_to_jai_definition :: (location: Jai_Definition_Location, placement: Editor_
     cursor.sel = location.offset;
     cursor.col_wanted = -1;
 
-    if config.settings.vim_mode {
-        vim_clear_command(editor);
-        editor.vim.mode = .Normal;
-        editor.vim.visual_line = false;
-        editor.vim.insert_count = 0;
-        editor.vim.repeat.recording = false;
-        reset_keeping_memory(*editor.vim.visual_cursors);
-    }
+    vim_reset_to_normal(editor, buffer, preserve_cursor = true);
 
     history_reset_last_seen_cursor();
     editor.cursor_moved = true;
