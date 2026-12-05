@@ -2499,6 +2499,10 @@ get_lang_from_path :: (full_path: string) -> Buffer.Lang {
         case "bash";            lang = .Shell;
         case "zsh";             lang = .Shell;
 
+        case "mk";              lang = .Makefile;
+        case "mak";             lang = .Makefile;
+        case "make";            lang = .Makefile;
+
         case "ini";             lang = .Ini;
 
         case "diff";            lang = .Diff;
@@ -2506,7 +2510,15 @@ get_lang_from_path :: (full_path: string) -> Buffer.Lang {
 
         case;
             // Files named `.focus_config` are assumed to have no extension
-            if equal_nocase(basename_with_extension, ".focus-config") then lang = .Focus_Config;
+            if equal_nocase(basename_with_extension, ".focus-config") {
+                lang = .Focus_Config;
+            } else if equal_nocase(basename_with_extension, "makefile") ||
+                      equal_nocase(basename_with_extension, "gnumakefile") ||
+                      equal_nocase(basename_with_extension, "bsdmakefile") ||
+                      (lowercase_extension != "txt" &&
+                       (equal_nocase(basename, "makefile") || equal_nocase(basename, "gnumakefile") || equal_nocase(basename, "bsdmakefile"))) {
+                lang = .Makefile;
+            }
     }
 
     if equal_nocase(basename_with_extension, "FOCUS-CHANGELOG.txt") then lang = .Todo;
@@ -4642,6 +4654,7 @@ toggle_comment :: (editor: *Editor, buffer: *Buffer, is_fallback := false) {
         case .Python;       #through;
         case .RenPy;        #through;
         case .Shell;        #through;
+        case .Makefile;     #through;
         case .Focus_Config; #through;
         case .Toml        ; #through;
         case .Focus_Theme;
@@ -4894,6 +4907,7 @@ toggle_block_comment :: (editor: *Editor, buffer: *Buffer, is_fallback := false)
         case .Python;       #through; // Yes, we could use multi-line strings but they have to be properly indented, so let's just fallback to several single-line comments and not to create more headache
         case .RenPy;        #through; // Yeah, there is a trick but meh (https://lemmasoft.renai.us/forums/viewtopic.php?p=299664#p299664 in case someone would like to implement it)
         case .Shell;        #through; // You could with herestrings but it runs into having to use specific identifiers like #string in Jai so let's not
+        case .Makefile;     #through;
         case .Zig;          #through;
         case .Ini;          #through;
         case .Focus_Config; #through;

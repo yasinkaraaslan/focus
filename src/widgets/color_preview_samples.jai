@@ -1553,3 +1553,40 @@ int main (string[] args) {
 }
 VALA
 ;
+
+SAMPLE_Makefile :: #string MAKEFILE
+# Build configuration
+CC      ?= cc
+CFLAGS  := -Wall -Wextra -O2
+BUILD   := build
+SRCS    := $(wildcard src/*.c)
+OBJS    := $(patsubst src/%.c,$(BUILD)/%.o,$(SRCS))
+
+.DEFAULT_GOAL := all
+.PHONY: all clean debug
+
+ifeq ($(DEBUG),1)
+override CFLAGS += -g -DDEBUG
+endif
+
+-include $(OBJS:.o=.d)
+
+all: $(BUILD)/app
+
+$(BUILD)/app: $(OBJS) | $(BUILD)
+	@echo "Linking $@..."
+	$(CC) $(LDFLAGS) -o $@ $^ $(LDLIBS)
+
+$(BUILD)/%.o: src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) -MMD -c $< -o $@
+
+$(BUILD):
+	@mkdir -p $@
+
+debug: CFLAGS += -g -O0
+debug: all
+
+clean:
+	-$(RM) -r $(BUILD)
+MAKEFILE
+;

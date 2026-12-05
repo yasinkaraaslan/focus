@@ -315,6 +315,8 @@ get_lang_from_name :: (lang_name: string) -> Buffer.Lang, found: bool {
         case "bash";  return .Shell,      true;
         case "zsh";   return .Shell,      true;
         case "md";    return .Markdown,   true;
+        case "make";  return .Makefile,   true;
+        case "mk";    return .Makefile,   true;
     }
 
     return .Plain_Text, false;

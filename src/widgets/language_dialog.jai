@@ -30,6 +30,10 @@ apply_selected_language :: (_: Editor_Placement) {
 
     retokenize(buffer);
     recalculate_settings(buffer);
+    if !buffer.indentation.was_manually_set {
+        buffer.indentation.type = get_default_indent_using(buffer);
+        buffer.indentation.size = 0;
+    }
 }
 
 language_dialog_on_show :: () {

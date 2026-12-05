@@ -1042,7 +1042,7 @@ indentation_detect_from_buffer_contents :: (buffer: *Buffer) {
 
 indentation_use_defaults_for_buffer :: (using buffer: *Buffer) {
     buffer_settings := get_settings(buffer);
-    indentation.type = buffer_settings.indent_using;
+    indentation.type = get_default_indent_using(buffer);
     indentation.size = cast(u8) buffer_settings.tab_size;
     add_success_message("Using defaults (%: %) for this file", ifx indentation.type == .spaces then "Spaces" else "Tabs", indentation.size, dismiss_in_seconds = 5);
 }
@@ -1325,8 +1325,7 @@ find_or_create_buffer :: (path: string, index_definitions := false) -> buffer_id
     recalculate_settings(buffer);
 
     // These values will be overwritten later if `detect_intentation` is true
-    buffer_settings := get_settings(buffer);
-    buffer.indentation.type = buffer_settings.indent_using;
+    buffer.indentation.type = get_default_indent_using(buffer);
     buffer.indentation.size = 0;
 
     if index_definitions && buffer.lang == .Jai then refresh_jai_definition_index(buffer);
@@ -1362,12 +1361,24 @@ get_buffer_name :: (buffer: Buffer) -> string {
     return "<new file>";
 }
 
+get_default_indent_using :: (buffer: Buffer) -> Indentation {
+    if buffer.lang == .Makefile {
+        for * config.file_specific_settings {
+            if it.overrides.indent_using.is_set && buffer_matches_file_specific_rules(buffer, it.match_rules) {
+                return get_settings(buffer).indent_using;
+            }
+        }
+        return .tabs;
+    }
+    return get_settings(buffer).indent_using;
+}
+
 get_buffer_indentation_and_tab_size :: inline (using buffer: Buffer) -> Indentation, tab_size: s32 {
     buffer_settings := get_settings(buffer);
     if indentation.size > 0 {
         return indentation.type, ifx indentation.type == .spaces then indentation.size else cast(s32) buffer_settings.tab_size;
     } else {
-        return buffer_settings.indent_using, cast(s32) buffer_settings.tab_size;
+        return get_default_indent_using(buffer), cast(s32) buffer_settings.tab_size;
     }
 }
 
@@ -1398,7 +1409,7 @@ detect_and_set_indentation :: (using buffer: *Buffer) -> enum { success; error; 
 
     if is_empty(bytes) {
         // Empty files get default indentation
-        indentation.type = buffer_settings.indent_using;
+        indentation.type = get_default_indent_using(buffer);
         indentation.size = cast(u8) buffer_settings.tab_size;
         return .not_enough_data;
     }
@@ -1438,9 +1449,15 @@ detect_and_set_indentation :: (using buffer: *Buffer) -> enum { success; error; 
         b += 1;
     }
 
+    if lang == .Makefile && num_lines_with_tabs > 0 && num_lines_with_tabs >= num_lines_with_spaces {
+        indentation.type = .tabs;
+        indentation.size = cast(u8) buffer_settings.tab_size;
+        return .success;
+    }
+
     if num_lines_with_tabs < 2 && num_lines_with_spaces < 2 {
         // Not enough information, use defaults
-        indentation.type = buffer_settings.indent_using;
+        indentation.type = get_default_indent_using(buffer);
         indentation.size = cast(u8) buffer_settings.tab_size;
         return .not_enough_data;
     }
@@ -1749,6 +1766,7 @@ get_tokenize_function :: (lang: Buffer.Lang) -> Tokenize_Function {
         case .RenPy;                return tokenize_renpy;
         case .Rust;                 return tokenize_rust;
         case .Shell;                return tokenize_shell;
+        case .Makefile;             return tokenize_makefile;
         case .Html;                 return tokenize_xml;
         case .Xml;                  return tokenize_xml;
         case .Vue;                  return tokenize_xml;
@@ -2028,6 +2046,7 @@ Buffer :: struct {
         Focus_Theme;
         Focus_Build_Panel;  // a fake lang to be assigned to the build panel instead of Plain_Text so that its tokens are preserved
         Vala;
+        Makefile;
     };
 }
 
