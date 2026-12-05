@@ -965,7 +965,7 @@ recalculate_settings :: (buffer: *Buffer) {
     lock(*buffer.content_lock);
     {
         if has_file_specific_settings {
-            if buffer.settings == null then buffer.settings = New(Settings, initialized = false,, focus_allocator);
+            if buffer.settings == null then buffer.settings = New(Settings, false,, focus_allocator);
             buffer.settings.* = aggregate_settings;
         } else if buffer.settings != null {
             free(buffer.settings,, focus_allocator);

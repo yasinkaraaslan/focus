@@ -111,7 +111,7 @@ find_index_from_left_whole_word :: (s: string, substring: string, start_index :=
 }
 
 fuzzy_match :: (str: string, filter: Fuzzy_Filter, only_exact := false) -> score: s32, highlights: [] bool, exact_match := false {
-    highlights := NewArray(str.count, bool, initialized = true);
+    highlights := NewArray(str.count, bool, true);
     if !filter.chunks return 0, highlights;
 
     MAX_CHARS :: 400;
@@ -129,7 +129,7 @@ fuzzy_match :: (str: string, filter: Fuzzy_Filter, only_exact := false) -> score
     score := 0;
 
     auto_release_temp();
-    chunk_highlights := NewArray(str.count, bool, initialized = false,, allocator = temp);  // to store temporary highlights we might later reject
+    chunk_highlights := NewArray(str.count, bool, false,, allocator = temp);  // to store temporary highlights we might later reject
 
     // Try matching each chunk exactly and accept the match if at least one matches
     for chunk : filter.chunks {

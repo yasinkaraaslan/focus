@@ -65,7 +65,7 @@ vim_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Event) -> ha
     if !config.settings.vim_mode || editor.search_bar.active return false;
 
     if event.type == .TEXT_INPUT && editor.vim.mode != .Insert {
-        if vim_is_find(editor.vim.prefix) then vim_handle_char(editor, buffer, event.utf32);
+        if vim_takes_literal_char(editor.vim.prefix) then vim_handle_char(editor, buffer, event.utf32);
         return true;
     }
 
@@ -78,19 +78,30 @@ vim_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Event) -> ha
         return true;
     }
 
-    if vim_is_find(editor.vim.prefix) && event.text_input_count == 0 &&
+    if vim_takes_literal_char(editor.vim.prefix) && event.text_input_count == 0 &&
        event.key_code != .SHIFT && event.key_code != .CTRL && event.key_code != .ALT && event.key_code != .CMD {
         if event.key_code == .TAB {
             vim_handle_char(editor, buffer, #char "\t");
             return true;
         }
-        if event.key_code == .ENTER || event.key_code == .NUMPAD_ENTER || event.key_code == .BACKSPACE {
+        if event.key_code == .ENTER || event.key_code == .NUMPAD_ENTER {
             // A non-text target must not fall through to an editing shortcut.
             vim_handle_char(editor, buffer, #char "\n");
             return true;
         }
+        if event.key_code == .BACKSPACE {
+            if vim_is_find(editor.vim.prefix) {
+                vim_handle_char(editor, buffer, #char "\n");
+            } else {
+                vim_clear_command(editor);
+                editor.vim.repeat.recording = false;
+            }
+            return true;
+        }
+        was_replace := editor.vim.prefix == #char "r";
         vim_clear_command(editor);
         editor.vim.repeat.recording = false;
+        if was_replace && ctrl_only && event.key_code == #char "C" return true;
     }
 
     if editor.vim.mode == .Insert return false;
@@ -106,7 +117,7 @@ vim_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Event) -> ha
     }
 
     if no_command_mods {
-        if vim_is_find(editor.vim.prefix) return false;
+        if vim_takes_literal_char(editor.vim.prefix) return false;
         char := vim_command_char(event.key_code, mods.shift_pressed);
         if char {
             vim_handle_char(editor, buffer, char);
@@ -149,7 +160,10 @@ vim_enter_normal :: (editor: *Editor, buffer: *Buffer) {
     editor.vim.visual_line = false;
 
     vim_action(editor, buffer, .escape);
-    for * editor.cursors { it.sel = it.pos; }
+    for * editor.cursors {
+        it.pos = vim_normal_pos(buffer, it.pos);
+        it.sel = it.pos;
+    }
 
     editor.cursor_moved = true;
     editor.refresh_selection = true;
@@ -222,6 +236,8 @@ vim_sync_selection :: (editor: *Editor, buffer: Buffer) {
 vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
     using editor.vim;
 
+    if !prefix && !pending && mode == .Visual && char == #char "u" return;
+
     if !prefix && !pending && mode == .Normal && (char == #char "u" || char == #char ".") {
         repeat.recording = false;
         reset_keeping_memory(*repeat.draft);
@@ -287,6 +303,11 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
         return;
     }
 
+    if command == #char "r" {
+        vim_replace_char(editor, buffer, char, times);
+        return;
+    }
+
     if command && !g {
         vim_mark(editor, buffer, command, char, op);
         return;
@@ -294,7 +315,9 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
 
     if !command {
         object := (op != 0 || mode == .Visual) && (char == #char "i" || char == #char "a");
-        if object || vim_is_find(char) || char == #char "g" || char == #char "m" || char == #char "'" || char == #char "`" {
+        mark_set := !op && char == #char "m";
+        replace := !op && char == #char "r";
+        if object || mark_set || replace || vim_is_find(char) || char == #char "g" || char == #char "'" || char == #char "`" {
             prefix = char;
             pending = op;
             if explicit_count then count = times;
@@ -349,11 +372,12 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
         case #char "y";
             if mode == .Visual {
                 before := vim_copy_cursors(editor);
+                was_linewise := visual_line;
                 for * cursor: editor.cursors { vim_visual_range(cursor, buffer, visual_line, char); }
 
                 visual_line = false;
                 mode = .Normal;
-                vim_apply_operator(editor, buffer, char, before);
+                vim_apply_operator(editor, buffer, char, before, linewise = was_linewise);
             } else {
                 pending = char;
                 if explicit_count then operator_count = times;
@@ -383,7 +407,7 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
             if mode != .Visual {
                 for * cursor: editor.cursors {
                     line := offset_to_real_line(buffer, cursor.pos);
-                    last := min(line + max(cast(s32) 2, times) - 1, cast(s32) buffer.line_starts.count - 1);
+                    last := min(line + max(cast(s32) 2, times) - 1, get_max_real_line_num(buffer));
                     cursor.sel = get_real_line_start_offset(buffer, line);
                     cursor.pos = get_real_line_end_offset(buffer, last);
                 }
@@ -414,6 +438,7 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
                 return;
             }
 
+            if buffer.readonly return;
             new_edit_group(buffer, editor);
             action: Action_Editors = ifx char == #char "O" then .new_line_above_without_breaking else .new_line_below_without_breaking;
             vim_action(editor, buffer, action);
@@ -428,31 +453,26 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
 
                 mode = .Normal;
                 visual_line = false;
-                vim_apply_operator(editor, buffer, op_char, before);
+                vim_apply_operator(editor, buffer, op_char, before, linewise = true);
             } else {
                 vim_motion(editor, buffer, #char "$", times, explicit_count, op_char);
             }
 
-        case #char "x"; #through;
-        case #char "p"; #through;
-        case #char "u";
-            if char == #char "x" && buffer.readonly return;
-
-            if mode == .Visual && char != #char "u" {
-                op_char := ifx char == #char "x" then cast(u32) #char "d" else cast(u32) #char "y";
-                for * cursor: editor.cursors { vim_visual_range(cursor, buffer, visual_line, op_char); }
-                if char == #char "x" then times = 1;
+        case #char "x";
+            if buffer.readonly {
+                if mode == .Visual { mode = .Normal; visual_line = false; }
+                return;
             }
-
-            action: Action_Editors = .delete_right_char;
-            if char == #char "p" then action = .paste;
-            if char == #char "u" then action = .undo;
-            new_edit_group(buffer, editor);
-
-            if char == #char "x" && mode != .Visual {
-                before := vim_copy_cursors(editor);
+            before := vim_copy_cursors(editor);
+            was_linewise := false;
+            if mode == .Visual {
+                was_linewise = visual_line;
+                for * cursor: editor.cursors { vim_visual_range(cursor, buffer, visual_line, #char "d"); }
+                mode = .Normal;
+                visual_line = false;
+                vim_apply_operator(editor, buffer, #char "d", before, linewise = was_linewise);
+            } else {
                 any_selection := false;
-
                 for * cursor : editor.cursors {
                     end := get_real_line_end_offset(buffer, offset_to_real_line(buffer, cursor.pos));
                     cursor.sel = cursor.pos;
@@ -464,16 +484,16 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
                     if has_selection(cursor) then any_selection = true;
                 }
 
-                if any_selection then vim_action(editor, buffer, action, undo_cursors = before);
-            } else {
-                for 1..times { vim_action(editor, buffer, action); }
+                if any_selection then vim_apply_operator(editor, buffer, #char "d", before);
             }
 
+        case #char "p";
+            vim_paste(editor, buffer, times);
+
+        case #char "u";
             new_edit_group(buffer, editor);
-            if mode == .Visual {
-                mode = .Normal;
-                visual_line = false;
-            }
+            for 1..times { vim_action(editor, buffer, .undo); }
+            new_edit_group(buffer, editor);
     }
 }
 
@@ -628,6 +648,10 @@ Vim_Motion :: struct {
 // each command's usual insertion position; I always uses the first nonblank.
 Vim_Insert_Position :: enum { At_Cursor; Append; First_Nonblank; Line_End; }
 
+vim_linewise_clipboard_hash: u64;
+vim_linewise_clipboard_set: bool;
+vim_linewise_leading_newline: bool;
+
 // ============================================================================
 // Control & command helpers
 // ============================================================================
@@ -642,6 +666,10 @@ vim_clear_command :: (editor: *Editor) {
 
 vim_is_find :: (key: u32) -> bool {
     return key == #char "f" || key == #char "F" || key == #char "t" || key == #char "T";
+}
+
+vim_takes_literal_char :: (key: u32) -> bool {
+    return vim_is_find(key) || key == #char "r";
 }
 
 // Shift affects command case/symbols, independently of layout and Caps Lock.
@@ -672,6 +700,7 @@ vim_handle_control :: (editor: *Editor, buffer: *Buffer, key: Input.Key_Code) ->
     editor.vim.repeat.recording = false;
 
     if key == #char "R" {
+        if editor.vim.mode == .Visual return true;
         for 1..times { vim_action(editor, buffer, .redo); }
         return true;
     }
@@ -858,6 +887,7 @@ vim_search_repeat :: (editor: *Editor, buffer: *Buffer, opposite: bool, times: s
 
     before := vim_copy_cursors(editor);
     has_range := false;
+    linewise := false;
 
     for * cursor, i: editor.cursors {
         origin := ifx i == editor.main_cursor && main_origin >= 0 then main_origin else cursor.pos;
@@ -868,7 +898,7 @@ vim_search_repeat :: (editor: *Editor, buffer: *Buffer, opposite: bool, times: s
         if i == editor.main_cursor && main_target >= 0 then target = main_target;
 
         if op {
-            vim_motion_range(cursor, buffer, .{pos = target}, op);
+            if vim_motion_range(cursor, buffer, .{pos = target}, op) then linewise = true;
             if has_selection(cursor) then has_range = true;
         } else {
             cursor.pos = target;
@@ -880,7 +910,7 @@ vim_search_repeat :: (editor: *Editor, buffer: *Buffer, opposite: bool, times: s
     }
 
     if op {
-        if has_range then vim_apply_operator(editor, buffer, op, before);
+        if has_range then vim_apply_operator(editor, buffer, op, before, linewise = linewise);
     } else if before[editor.main_cursor].pos != editor.cursors[editor.main_cursor].pos {
         vim_record_jump(editor, before[editor.main_cursor]);
     }
@@ -1013,6 +1043,7 @@ vim_motion :: (editor: *Editor, buffer: *Buffer, char: u32, times: s32, explicit
     main := editor.cursors[editor.main_cursor];
     any_valid := false;
     jump := false;
+    linewise := false;
 
     for * cursor, i: editor.cursors {
         motion := vim_motion_target(editor, buffer, cursor, char, times, explicit_count, op, g);
@@ -1025,7 +1056,7 @@ vim_motion :: (editor: *Editor, buffer: *Buffer, char: u32, times: s32, explicit
         if i == editor.main_cursor then jump = motion.jump && motion.pos != main.pos;
 
         if op {
-            vim_motion_range(cursor, buffer, motion, op);
+            if vim_motion_range(cursor, buffer, motion, op) then linewise = true;
         } else {
             cursor.pos = vim_normal_pos(buffer, motion.pos);
             if editor.vim.mode != .Visual {
@@ -1039,7 +1070,7 @@ vim_motion :: (editor: *Editor, buffer: *Buffer, char: u32, times: s32, explicit
     }
 
     if jump && !op then vim_record_jump(editor, main);
-    if op && any_valid then vim_apply_operator(editor, buffer, op, before);
+    if op && any_valid then vim_apply_operator(editor, buffer, op, before, linewise = linewise);
 
     editor.cursor_moved = true;
     editor.refresh_selection = true;
@@ -1062,12 +1093,15 @@ vim_motion_target :: (editor: *Editor, buffer: *Buffer, cursor: *Cursor, char: u
         result.jump = true;
     } else if char == #char "j" || char == #char "k" {
         coords := ifx g then offset_to_coords(editor, buffer, pos) else offset_to_real_coords(buffer, pos);
+        max_target_line := ifx g then get_max_line_num(editor, buffer) else max_line;
+        target_line := clamp(coords.line + (ifx char == #char "j" then times else -times), 0, max_target_line);
+        if target_line == coords.line return .{pos = pos, valid = false};
+
         if cursor.col_wanted < 0 then cursor.col_wanted = coords.col;
         coords.col = cursor.col_wanted;
-        coords.line += ifx char == #char "j" then times else -times;
+        coords.line = target_line;
         result.pos = ifx g then coords_to_offset(editor, buffer, coords) else real_coords_to_offset(buffer, coords);
         result.linewise = !g;
-        result.valid = result.pos != pos;
     } else if char == #char "$" {
         if times > 1 && line == max_line && op return .{pos = pos, valid = false};
 
@@ -1083,8 +1117,10 @@ vim_motion_target :: (editor: *Editor, buffer: *Buffer, cursor: *Cursor, char: u
         }
     } else if char == #char "0" {
         result.pos = start;
+        if op then result.valid = result.pos != pos;
     } else if char == #char "^" {
         result.pos = get_first_nonblank_offset(buffer, pos);
+        if op then result.valid = result.pos != pos;
     } else if char == #char "+" || char == #char "-" || char == #char "_" || char == #char "\n" {
         delta := times;
         if char == #char "-" then delta = -times;
@@ -1159,12 +1195,16 @@ vim_motion_target :: (editor: *Editor, buffer: *Buffer, cursor: *Cursor, char: u
         }
 
         result.inclusive = motion == #char "e" || motion == #char "E";
+        if op {
+            if result.inclusive then result.valid = pos < buffer.bytes.count;
+            else result.valid = result.pos != pos;
+        }
     }
 
     return result;
 }
 
-vim_motion_range :: (cursor: *Cursor, buffer: Buffer, motion: Vim_Motion, op: u32) {
+vim_motion_range :: (cursor: *Cursor, buffer: Buffer, motion: Vim_Motion, op: u32) -> bool {
     first := min(cursor.pos, motion.pos);
     last := max(cursor.pos, motion.pos);
     first_line := offset_to_real_line(buffer, first);
@@ -1198,6 +1238,7 @@ vim_motion_range :: (cursor: *Cursor, buffer: Buffer, motion: Vim_Motion, op: u3
         cursor.pos = get_real_line_start_offset(buffer, last_line);
         vim_line_range(cursor, buffer, op);
     }
+    return linewise;
 }
 
 vim_word_end_backward :: (buffer: Buffer, pos: s32, big: bool) -> s32 {
@@ -1367,17 +1408,25 @@ vim_select_object :: (editor: *Editor, buffer: *Buffer, object: u32, around: boo
     cursors_start_blinking();
     if !op return;
 
-    vim_apply_operator(editor, buffer, op, before);
+    vim_apply_operator(editor, buffer, op, before, linewise = object == #char "p");
 }
 
 vim_word_object :: (buffer: Buffer, origin: s32, big: bool, around: bool, times: s32) -> s32, s32, bool {
+    if buffer.bytes[origin] == #char "\n" return origin, origin, false;
+
+    is_horiz_space :: (byte: u8) -> bool { return byte == #char " " || byte == #char "\t"; }
+
     kind := vim_word_class(buffer.bytes[origin], big);
     on_space := kind == 0;
 
     start := origin;
     while start > 0 {
         previous := prev_char_offset(buffer.bytes, start);
-        if vim_word_class(buffer.bytes[previous], big) != kind break;
+        if on_space {
+            if !is_horiz_space(buffer.bytes[previous]) break;
+        } else {
+            if vim_word_class(buffer.bytes[previous], big) != kind break;
+        }
         start = previous;
     }
 
@@ -1389,10 +1438,18 @@ vim_word_object :: (buffer: Buffer, origin: s32, big: bool, around: bool, times:
                 end = next_char_offset(buffer.bytes, end);
             }
             if end >= buffer.bytes.count break;
+        } else if buffer.bytes[end] == #char "\n" {
+            break;
         }
         kind = vim_word_class(buffer.bytes[end], big);
-        while end < buffer.bytes.count && vim_word_class(buffer.bytes[end], big) == kind {
-            end = next_char_offset(buffer.bytes, end);
+        if kind == 0 {
+            while end < buffer.bytes.count && is_horiz_space(buffer.bytes[end]) {
+                end = next_char_offset(buffer.bytes, end);
+            }
+        } else {
+            while end < buffer.bytes.count && vim_word_class(buffer.bytes[end], big) == kind {
+                end = next_char_offset(buffer.bytes, end);
+            }
         }
         if end >= buffer.bytes.count break;
     }
@@ -1400,13 +1457,13 @@ vim_word_object :: (buffer: Buffer, origin: s32, big: bool, around: bool, times:
     if around && !on_space {
         // Prefer trailing horizontal space; at EOL use preceding space.
         after := end;
-        while after < buffer.bytes.count && (buffer.bytes[after] == #char " " || buffer.bytes[after] == #char "\t") {
+        while after < buffer.bytes.count && is_horiz_space(buffer.bytes[after]) {
             after += 1;
         }
         if after > end {
             end = after;
         } else {
-            while start > 0 && (buffer.bytes[start - 1] == #char " " || buffer.bytes[start - 1] == #char "\t") {
+            while start > 0 && is_horiz_space(buffer.bytes[start - 1]) {
                 start -= 1;
             }
         }
@@ -1497,7 +1554,11 @@ vim_pair_object :: (buffer: Buffer, origin: s32, object: u32, around: bool, time
 vim_paragraph_object :: (buffer: Buffer, origin: s32, around: bool, times: s32) -> s32, s32, bool {
     first := offset_to_real_line(buffer, origin);
     last := first;
-    max_line := get_max_real_line_num(buffer);
+    real_max_line := get_max_real_line_num(buffer);
+    max_line := real_max_line;
+    if max_line > first && get_real_line_start_offset(buffer, max_line) == buffer.bytes.count {
+        max_line -= 1;
+    }
     blank := vim_paragraph_object_blank(buffer, first);
     while first > 0 && vim_paragraph_object_blank(buffer, first - 1) == blank { first -= 1; }
     for step: 1..times {
@@ -1521,7 +1582,7 @@ vim_paragraph_object :: (buffer: Buffer, origin: s32, around: bool, times: s32) 
         while first > 0 && vim_paragraph_object_blank(buffer, first - 1) { first -= 1; }
     }
     start := get_real_line_start_offset(buffer, first);
-    end := ifx last < max_line then get_real_line_start_offset(buffer, last + 1) else cast(s32) buffer.bytes.count;
+    end := ifx last < real_max_line then get_real_line_start_offset(buffer, last + 1) else cast(s32) buffer.bytes.count;
     return start, end, true;
 }
 
@@ -1642,17 +1703,23 @@ vim_mark :: (editor: *Editor, buffer: *Buffer, command: u32, name: u32, op: u32)
     before := vim_copy_cursors(editor);
     target := vim_normal_pos(buffer, mark.pos);
     if command == #char "'" then target = get_first_nonblank_offset(buffer, target);
+    has_range := false;
+    linewise := false;
     for * cursor: editor.cursors {
         if op {
-            vim_motion_range(cursor, buffer, .{pos = target, linewise = command == #char "'"}, op);
+            if vim_motion_range(cursor, buffer, .{pos = target, linewise = command == #char "'"}, op) then linewise = true;
+            if command == #char "'" || has_selection(cursor) then has_range = true;
         } else {
             cursor.pos = target;
             if editor.vim.mode != .Visual then cursor.sel = target;
         }
         cursor.col_wanted = -1;
     }
-    if op then vim_apply_operator(editor, buffer, op, before);
-    else if before[editor.main_cursor].pos != target then vim_record_jump(editor, before[editor.main_cursor]);
+    if op {
+        if has_range then vim_apply_operator(editor, buffer, op, before, linewise = linewise);
+    } else if before[editor.main_cursor].pos != target {
+        vim_record_jump(editor, before[editor.main_cursor]);
+    }
     editor.cursor_moved = true;
     editor.refresh_selection = true;
 }
@@ -1687,6 +1754,9 @@ vim_normal_pos :: (buffer: Buffer, pos: s32) -> s32 {
     end := get_real_line_end_offset(buffer, line);
 
     if pos >= end && end > start then pos = prev_char_offset(buffer.bytes, end);
+    while pos > start && pos < buffer.bytes.count && (buffer.bytes[pos] & 0xC0) == 0x80 {
+        pos -= 1;
+    }
     return pos;
 }
 
@@ -1709,7 +1779,7 @@ vim_line_range :: (cursor: *Cursor, buffer: Buffer, op: u32) {
     cursor.pos = end;
 }
 
-vim_apply_operator :: (editor: *Editor, buffer: *Buffer, op: u32, before: [] Cursor) {
+vim_apply_operator :: (editor: *Editor, buffer: *Buffer, op: u32, before: [] Cursor, linewise := false) {
     any_text := false;
     for editor.cursors { if has_selection(it) then any_text = true; }
 
@@ -1720,6 +1790,14 @@ vim_apply_operator :: (editor: *Editor, buffer: *Buffer, op: u32, before: [] Cur
         new_edit_group(buffer, editor);
         organise_cursors(editor);
         vim_action(editor, buffer, .copy);
+        if linewise {
+            vim_linewise_clipboard_set = true;
+            vim_linewise_clipboard_hash = calculate_hash(to_bytes(clipboard.text));
+            vim_linewise_leading_newline = op == #char "d" && starts_with(clipboard.text, "\n") && !ends_with(clipboard.text, "\n");
+        } else {
+            vim_linewise_clipboard_set = false;
+            vim_linewise_leading_newline = false;
+        }
 
         if op != #char "y" then vim_action(editor, buffer, .delete_right_char, undo_cursors = before);
     }
@@ -1745,7 +1823,142 @@ vim_line_operator :: (editor: *Editor, buffer: *Buffer, op: u32, times: s32) {
         vim_line_range(cursor, buffer, op);
     }
 
-    vim_apply_operator(editor, buffer, op, before);
+    vim_apply_operator(editor, buffer, op, before, linewise = true);
+}
+
+vim_paste :: (editor: *Editor, buffer: *Buffer, times: s32) {
+    was_visual := editor.vim.mode == .Visual;
+    visual_line := editor.vim.visual_line;
+    if was_visual {
+        editor.vim.mode = .Normal;
+        editor.vim.visual_line = false;
+    }
+    if buffer.readonly return;
+
+    system_clipboard_text := os_clipboard_get_text();
+    clipboard_bytes := to_bytes(system_clipboard_text);
+    remove_crlf_in_place(*clipboard_bytes);
+    system_clipboard_text = cast(string) clipboard_bytes;
+
+    if system_clipboard_text != clipboard.text {
+        if clipboard.text then free(clipboard.text);
+        clipboard.text = system_clipboard_text;
+        array_reset(*clipboard.slices);
+    } else {
+        free(system_clipboard_text);
+    }
+    if !clipboard.text return;
+
+    is_linewise := (vim_linewise_clipboard_set && calculate_hash(to_bytes(clipboard.text)) == vim_linewise_clipboard_hash) ||
+                   (clipboard.slices.count == 1 && !clipboard.slices[0].was_selected);
+
+    b: String_Builder;
+    b.allocator = temp;
+    if is_linewise {
+        line_text := clipboard.text;
+        if vim_linewise_clipboard_set && vim_linewise_leading_newline && starts_with(line_text, "\n") {
+            line_text = advance(line_text, 1);
+        } else if ends_with(line_text, "\n") {
+            line_text.count -= 1;
+        }
+        for i: 1..times {
+            if i > 1 then append(*b, "\n");
+            append(*b, line_text);
+        }
+    } else {
+        for 1..times { append(*b, clipboard.text); }
+    }
+    block := builder_to_string(*b,, allocator = temp);
+
+    new_edit_group(buffer, editor);
+    context.current_editor_id = get_active_editor_id();
+    defer context.current_editor_id = -1;
+
+    before := vim_copy_cursors(editor);
+    if !buffer.edits {
+        resize(*buffer.cursors, before.count);
+        for cursor, i : before { buffer.cursors[i] = cursor; }
+    }
+
+    if was_visual {
+        for * cursor : editor.cursors { vim_visual_range(cursor, buffer, visual_line, #char "y"); }
+        organise_cursors(editor);
+
+        delta: s32;
+        for * cursor : editor.cursors {
+            sel := get_selection(cursor);
+            start := sel.start + delta;
+            end := sel.end + delta;
+
+            insert_str := block;
+            if visual_line && end > start && buffer.bytes[end - 1] == #char "\n" {
+                insert_str = tprint("%\n", block);
+            }
+
+            replace_range(buffer, .{start, end}, insert_str);
+            delta += cast(s32) (insert_str.count - (end - start));
+
+            if is_linewise {
+                cursor.pos = start;
+            } else if insert_str.count > 0 {
+                cursor.pos = prev_char_offset(buffer.bytes, start + cast(s32) insert_str.count);
+            } else {
+                cursor.pos = start;
+            }
+            cursor.sel = cursor.pos;
+            cursor.col_wanted = -1;
+        }
+    } else {
+        organise_cursors(editor);
+        orig_positions := NewArray(editor.cursors.count, s32,, allocator = temp);
+        for cursor, i : editor.cursors {
+            line := offset_to_real_line(buffer, cursor.pos);
+            line_end := get_real_line_end_offset(buffer, line);
+            if is_linewise {
+                orig_positions[i] = line_end;
+            } else {
+                orig_positions[i] = ifx cursor.pos < line_end then next_char_offset(buffer.bytes, cursor.pos) else cursor.pos;
+            }
+        }
+
+        delta: s32;
+        for * cursor, i : editor.cursors {
+            insert_pos := orig_positions[i] + delta;
+            if is_linewise {
+                insert_str := ifx buffer.bytes.count == 0 then block else tprint("\n%", block);
+                insert_string_at_offset(buffer, insert_pos, insert_str);
+                delta += cast(s32) insert_str.count;
+                cursor.pos = ifx insert_str.count > block.count then insert_pos + 1 else insert_pos;
+            } else {
+                insert_string_at_offset(buffer, insert_pos, block);
+                delta += cast(s32) block.count;
+                cursor.pos = ifx block.count > 0 then prev_char_offset(buffer.bytes, insert_pos + cast(s32) block.count) else insert_pos;
+            }
+            cursor.sel = cursor.pos;
+            cursor.col_wanted = -1;
+        }
+    }
+
+    if buffer.dirty {
+        rescan_for_lines(buffer);
+        if line_wrap_is_active(editor) then rescan_for_wrapped_lines(editor, buffer);
+        if !is_empty(editor.search_bar.results) then search_and_update_results(editor, buffer, jump = false);
+        maybe_make_temporary_editor_permanent();
+        buffer.last_edit_time = frame_time64;
+    }
+
+    if is_linewise {
+        for * cursor : editor.cursors {
+            cursor.pos = get_first_nonblank_offset(buffer, cursor.pos);
+            cursor.sel = cursor.pos;
+        }
+    }
+
+    organise_cursors(editor);
+    new_edit_group(buffer, editor);
+    editor.cursor_moved = true;
+    editor.refresh_selection = true;
+    cursors_start_blinking();
 }
 
 // Vim tracks inclusive endpoints. Focus uses half-open selections for drawing
@@ -1788,6 +2001,172 @@ vim_visual_refresh :: (editor: *Editor, buffer: Buffer) {
     }
 
     editor.refresh_selection = true;
+}
+
+vim_replace_char :: (editor: *Editor, buffer: *Buffer, char: u32, times: s32) {
+    was_visual := editor.vim.mode == .Visual;
+    visual_line := editor.vim.visual_line;
+    if was_visual {
+        editor.vim.mode = .Normal;
+        editor.vim.visual_line = false;
+    }
+    if buffer.readonly return;
+
+    utf8 := convert_utf32_to_utf8(char);
+    char_str := to_string(*utf8);
+
+    new_edit_group(buffer, editor);
+    context.current_editor_id = get_active_editor_id();
+    defer context.current_editor_id = -1;
+
+    before := vim_copy_cursors(editor);
+    snapshot_before :: () #expand {
+        if !buffer.edits {
+            resize(*buffer.cursors, before.count);
+            for cursor, i : before { buffer.cursors[i] = cursor; }
+        }
+    }
+
+    Replace_Span :: struct { start: s32; end: s32; count: s32; valid: bool; }
+    spans: [] Replace_Span;
+
+    if was_visual {
+        for * cursor : editor.cursors { vim_visual_range(cursor, buffer, visual_line, #char "y"); }
+        organise_cursors(editor);
+
+        delta: s32;
+        for * cursor : editor.cursors {
+            sel := get_selection(cursor);
+            start := sel.start + delta;
+            end := sel.end + delta;
+
+            b: String_Builder;
+            b.allocator = temp;
+            pos := start;
+            while pos < end {
+                next_pos := next_char_offset(buffer.bytes, pos);
+                if buffer.bytes[pos] == #char "\n" {
+                    append(*b, "\n");
+                } else {
+                    append(*b, char_str);
+                }
+                pos = next_pos;
+            }
+
+            replacement := builder_to_string(*b,, allocator = temp);
+            old_str := cast(string) to_view(buffer.bytes, start, end - start);
+            if replacement != old_str {
+                snapshot_before();
+                replace_range(buffer, .{start, end}, replacement);
+                delta += cast(s32) (replacement.count - (end - start));
+            }
+
+            cursor.pos = start;
+            cursor.sel = start;
+            cursor.col_wanted = -1;
+        }
+    } else {
+        organise_cursors(editor);
+
+        spans = NewArray(editor.cursors.count, Replace_Span,, allocator = temp);
+        for cursor, i : editor.cursors {
+            line := offset_to_real_line(buffer, cursor.pos);
+            line_end := get_real_line_end_offset(buffer, line);
+            range_end := cursor.pos;
+            enough := true;
+            for 1..times {
+                if range_end >= line_end { enough = false; break; }
+                range_end = next_char_offset(buffer.bytes, range_end);
+            }
+            if enough {
+                spans[i] = .{start = cursor.pos, end = range_end, count = times, valid = true};
+            }
+        }
+
+        delta: s32;
+        prev_end: s32 = -1;
+        prev_cursor_pos: s32 = 0;
+        for * cursor, i : editor.cursors {
+            span := spans[i];
+            if !span.valid {
+                cursor.pos += delta;
+                cursor.sel = cursor.pos;
+                continue;
+            }
+
+            actual_start := span.start;
+            actual_count := span.count;
+            if actual_start < prev_end {
+                if span.end <= prev_end {
+                    cursor.pos = prev_cursor_pos;
+                    cursor.sel = cursor.pos;
+                    cursor.col_wanted = -1;
+                    continue;
+                }
+                actual_start = prev_end;
+                actual_count = 0;
+                p := actual_start + delta;
+                shifted_end := span.end + delta;
+                while p < shifted_end {
+                    p = next_char_offset(buffer.bytes, p);
+                    actual_count += 1;
+                }
+            }
+
+            start := actual_start + delta;
+            end := span.end + delta;
+
+            replacement: string;
+            if char == #char "\n" {
+                replacement = ifx actual_start > span.start then "" else "\n";
+            } else {
+                b: String_Builder;
+                b.allocator = temp;
+                for 1..actual_count { append(*b, char_str); }
+                replacement = builder_to_string(*b,, allocator = temp);
+            }
+
+            old_str := cast(string) to_view(buffer.bytes, start, end - start);
+            if replacement != old_str {
+                snapshot_before();
+                replace_range(buffer, .{start, end}, replacement);
+                delta += cast(s32) (replacement.count - (end - start));
+            }
+
+            if char == #char "\n" {
+                cursor.pos = start + cast(s32) replacement.count;
+            } else {
+                cursor.pos = start + cast(s32) ((actual_count - 1) * char_str.count);
+            }
+            cursor.sel = cursor.pos;
+            cursor.col_wanted = -1;
+            prev_end = span.end;
+            prev_cursor_pos = cursor.pos;
+        }
+    }
+
+    if buffer.dirty {
+        rescan_for_lines(buffer);
+        if line_wrap_is_active(editor) then rescan_for_wrapped_lines(editor, buffer);
+        if !is_empty(editor.search_bar.results) then search_and_update_results(editor, buffer, jump = false);
+        maybe_make_temporary_editor_permanent();
+        buffer.last_edit_time = frame_time64;
+    }
+
+    if !was_visual && char == #char "\n" {
+        for * cursor, i : editor.cursors {
+            if spans[i].valid {
+                cursor.pos = get_first_nonblank_offset(buffer, cursor.pos);
+                cursor.sel = cursor.pos;
+            }
+        }
+    }
+
+    organise_cursors(editor);
+    new_edit_group(buffer, editor);
+    editor.cursor_moved = true;
+    editor.refresh_selection = true;
+    cursors_start_blinking();
 }
 
 vim_prepare_insert :: (editor: *Editor, buffer: *Buffer, where: Vim_Insert_Position, times: s32, open_line := false) {
@@ -1856,6 +2235,7 @@ vim_prepare_insert :: (editor: *Editor, buffer: *Buffer, where: Vim_Insert_Posit
     organise_cursors(editor);
 
     editor.vim.mode = .Insert;
+    editor.vim.visual_line = false;
     editor.vim.insert_count = times;
     editor.vim.insert_on_new_lines = open_line;
     repeat := *editor.vim.repeat;
@@ -1984,7 +2364,9 @@ vim_finish_counted_insert :: (editor: *Editor, buffer: *Buffer) {
     // Replay just the Insert input. The opening command and Escape run once.
     was_replaying := repeat.replaying;
     steps := ifx was_replaying then repeat.last_change else repeat.draft;
-    end := ifx was_replaying then repeat.replay_index else steps.count - 1;
+    end := ifx was_replaying then repeat.replay_index
+           else ifx steps.count > 0 && steps[steps.count - 1].kind == .Escape then steps.count - 1
+           else steps.count;
     repeat.replaying = true;
     defer repeat.replaying = was_replaying;
 
