@@ -43,102 +43,29 @@ main :: () {
 
     init_editors();
     init_buffers();
-    load_global_config(fallback_to_default_on_failure = true);
 
-    window_x, window_y, window_width, window_height = platform_get_centered_window_dimensions(config.settings.open_on_the_biggest_monitor);
+    focus_executable_args = get_command_line_arguments();
 
-    if config.settings.window_width  > 0 then window_width  = xx config.settings.window_width;
-    if config.settings.window_height > 0 then window_height = xx config.settings.window_height;
-    if config.settings.window_x != -1000 then window_x      = xx config.settings.window_x;
-    if config.settings.window_y != -1000 then window_y      = xx config.settings.window_y;
+    load_configs_and_start_session(focus_executable_args);
+    should_reload_workspace = false;
+
+    // Create window
+    window_x, window_y, window_width, window_height = platform_get_centered_window_dimensions(context.config.settings.open_on_the_biggest_monitor);
+
+    if context.config.settings.window_width  > 0 then window_width  = xx context.config.settings.window_width;
+    if context.config.settings.window_height > 0 then window_height = xx context.config.settings.window_height;
+    if context.config.settings.window_x != -1000 then window_x      = xx context.config.settings.window_x;
+    if context.config.settings.window_y != -1000 then window_y      = xx context.config.settings.window_y;
 
     window_generic_title = ifx DEBUG then "Focus (debug mode)" else "Focus";
     platform_create_window();
 
-    // Process command line parameters
-    focus_executable_args = get_command_line_arguments();
-
-    args := focus_executable_args;
-    if args.count == 3 && args[1] == "-project" {
-        // - `focus.exe -project "Project Name"` or `focus.exe -project <path/to/project>` will load a project. No other arguments are allowed.
-        project := args[2];
-        success: bool;
-        if ends_with_nocase(project, ".focus-config") {
-            success = load_project_config(project);
-        } else {
-            config_path := tprint("%/%.focus-config", projects_dir, project);
-            success = load_project_config(config_path);
-        }
-        if !success then add_user_error("Couldn't load project config '%' provided in the command line arguments", project);
+    {
+        editor_id := get_visible_editor_id(editors.active_pane);
+        found, editor := find_editor(editor_id);
+        buffer_id := ifx found then editor.buffer_id else -1;
+        update_window_title(buffer_id);
     }
-    else if args.count >= 2 {
-        // - `focus.exe <path1> <path2> ...` will open files or add directories to the workspace
-        dirs_from_args: [..] string;
-        dirs_from_args.allocator = temp;
-
-        for path : array_view(args, 1, args.count - 1) {
-            if is_directory(path) {
-                dir := trim_right(path, "\\/");
-                project_config_path := tprint("%/.focus-config", dir);
-                if !project_config.loaded && file_exists(project_config_path) {
-                    success := load_project_config(project_config_path);
-                    if !success then add_user_error("Tried to load project config from % but couldn't due to errors", project_config_path);
-                } else {
-                    array_add(*dirs_from_args, dir);
-                }
-            } else if file_exists(path) {
-                editors_open_file(path);
-            } else {
-                if path == "-project" {
-                    add_user_error("The '-project' command line argument is used incorrectly.\nCorrect usage: focus -project <project name or path>.\nNo other arguments are allowed in this case.");
-                } else if starts_with(path, "-") {
-                    add_user_error("Invalid command line parameter '%'.", path);
-                } else {
-                    opened := false;
-                    found, file, line_str := split_from_right(path, ":",, temp);
-                    if found {
-                        line, success := parse_int(*line_str);
-                        if success && line >= 0 && file_exists(file) && !is_directory(file) {
-                            editors_open_file(file, line = line);
-                            opened = true;
-                        }
-                    }
-
-                    if !opened add_user_error("Invalid command line parameter '%'.\nAttempted to load it as a file or a directory, but it doesn't exist.", path);
-                }
-            }
-        }
-
-        for < dir : dirs_from_args  add_directory_to_workspace(dir, index = 0);
-    }
-
-    // Maybe load project from a .focus-config file in the current directory
-    if !project_config.loaded {
-        if file_exists(".focus-config") {
-            project_config_path, success := get_absolute_path(".focus-config",, temp);
-            if success {
-                success := load_project_config(project_config_path);
-                if !success then add_user_error("Tried to load project config from % but couldn't due to errors", project_config_path);
-            }
-        }
-    }
-
-    if !project_config.loaded && !project_dirs {
-        session = maybe_load_previous_session();
-
-        // Maybe load most recent project
-        if config.settings.load_most_recent_project_on_start {
-            most_recent_projects := get_most_recent_projects();
-            if most_recent_projects {
-                success := load_project_config(most_recent_projects[0]);
-                if !success then add_user_error("Couldn't load most recent project '%'", most_recent_projects[0]);
-            }
-        }
-    } else {
-        session = start_fresh_session();
-    }
-
-    if project_config.loaded then update_window_title();
 
     init_workspace();
     init_build_system();
@@ -150,13 +77,13 @@ main :: () {
 
     #if OS == .MACOS {
         // On macOS, attempting to maximize the window before a frame has been drawn results in a crash, so we delay it until the end of the first frame.
-        should_maximize := config.settings.maximize_on_start;
+        should_maximize := context.config.settings.maximize_on_start;
     } else {
-        if config.settings.maximize_on_start then platform_maximize_window(window);
+        if context.config.settings.maximize_on_start then platform_maximize_window(window);
     }
     #if OS == .WINDOWS {
         // A hacky workaround to display the dark title bar properly. Nothing else we've tried worked
-        if config.settings.dark_titlebar && !config.settings.maximize_on_start {
+        if context.config.settings.dark_titlebar && !context.config.settings.maximize_on_start {
             ShowWindow(window, SW_HIDE);
             ShowWindow(window, SW_SHOW);
         }
@@ -182,8 +109,8 @@ main :: () {
     start_workspace_scan();
 
     dpi_scale = platform_get_dpi_scale(window);
-    init_fonts_and_dependent_things();
-    old_line_height = line_height;
+    refresh_fonts();
+    previous_line_height := get_line_height();
 
     window_has_focus := true;
     window_resized   := false;
@@ -208,18 +135,19 @@ main :: () {
         frame_time = current_time;
         frame_time64 = to_float64_seconds(frame_time);
 
-        old_line_height = line_height;
         for Input.get_window_resizes() {
             Simp.update_window(it.window);
             if (it.window == window) {
-                should_reinit := dont_ignore_next_window_resize || ((it.width != window_width) || (it.height != window_height));
+                should_update := dont_ignore_next_window_resize || ((it.width != window_width) || (it.height != window_height));
                 window_width = it.width;
                 window_height = it.height;
-                if should_reinit {
-                    // Cleanup: revisit this code, it's been touched by multiple people and needs simplification
-                    screen    = make_rect(0, 0, window_width, window_height);
-                    dpi_scale = platform_get_dpi_scale(window);
-                    init_fonts_and_dependent_things();
+                if should_update {
+                    screen = make_rect(0, 0, window_width, window_height);
+                    new_dpi_scale := platform_get_dpi_scale(window);
+                    if new_dpi_scale != dpi_scale {
+                        dpi_scale = new_dpi_scale;
+                        refresh_fonts();
+                    }
                     dont_ignore_next_window_resize = false;
                 }
                 window_resized = true;
@@ -238,15 +166,10 @@ main :: () {
         workspace_update();
         finder_update();
 
+        adjust_viewports_for_line_height_change(*previous_line_height);
+
         for * editor : open_editors {
-            using editor;
-            cursor_moved = false;
-            if old_line_height != line_height {
-                // Adjust viewport position
-                lines_scrolled := viewport.top / old_line_height;
-                viewport.scroll_y.target = xx (lines_scrolled * line_height);
-                viewport.top = viewport.scroll_y.target;
-            }
+            editor.cursor_moved = false;
         }
 
         // Keyboard and text input events may be generated for the same keypress.
@@ -261,8 +184,14 @@ main :: () {
                     defer_action_quit();
 
                 case .KEYBOARD;
+                    #if OS == .MACOS {
+                        if !event.key_pressed && (event.key_code == .CTRL || event.key_code == .SHIFT || event.key_code == .ALT || event.key_code == .CMD) {
+                            maybe_deactivate_lingering_actions(event.modifier_flags);
+                        }
+                    }
+
                     // Double shift click
-                    if config.settings.double_shift_to_search_in_workspace && event.key_code == .SHIFT {
+                    if context.config.settings.double_shift_to_search_in_workspace && event.key_code == .SHIFT {
                         using shift_key;
                         if !event.key_pressed then last_release = frame_time;
                         if event.key_pressed && only_shift_pressed(event.modifier_flags) {
@@ -338,19 +267,32 @@ main :: () {
             if handled && !lingering_action_activated_this_frame then clear_all_lingering_actions();
         }
 
-        maybe_deactivate_lingering_actions();
+        maybe_deactivate_lingering_actions(.{ ctrl_pressed = ctrl_pressed(), shift_pressed = shift_pressed(), alt_pressed = alt_pressed(), cmd_meta_pressed = cmd_meta_pressed() });
 
         execute_deferred_actions();
 
+        if should_reload_workspace {
+            // TODO: this is a temporary solution around the limitation of the deferred action system.
+            // We can't currently properly defer actions from within deferred actions, therefore
+            // we can't execute the refresh config action and defer a workspace reload from within it.
+            // The deferred action system will need to be redesigned.
+            defer_action_reload_workspace(automatic = true);
+            should_reload_workspace = false;
+        }
+
         build_system_update();
         maybe_revert_temporary_theme();
+        adjust_viewports_for_line_height_change(*previous_line_height);
         refresh_open_buffers();
+        do_registry_cleanup();
 
         draw_frame();
 
         pointer_end_frame();
 
         maybe_save_cursor_history();
+
+        cleanup_old_config_snapshots();
 
         reset_temporary_storage();
 
@@ -381,10 +323,10 @@ main :: () {
 
 action_open_in_terminal :: () {
     path: string;
-    if project_dirs {
-        path = project_dirs[0].path;
+    if unique_project_dirs {
+        path = unique_project_dirs[0];
     } else {
-        path = get_working_directory_from_workspace(config.workspace.members);
+        path = get_working_directory_from_workspace(context.config.workspace.members);
     }
 
     if !path {
@@ -406,9 +348,9 @@ handle_common_editor_action :: (action: Action_Editors, placement: Editor_Placem
 
         case .open_another_editor_instance;                     open_another_editor_instance();                     return true;
 
-        case .increase_font_size;                               increase_font_size();                               return true;
-        case .decrease_font_size;                               decrease_font_size();                               return true;
-        case .reset_font_size_to_default;                       reset_font_size_to_default();                       return true;
+        case .zoom_in;                                          zoom_in();                                          return true;
+        case .zoom_out;                                         zoom_out();                                         return true;
+        case .reset_zoom;                                       reset_zoom();                                       return true;
 
         case .open_project;                                     print("UNIMPLEMENTED\n");  /* !!!!!!!!!!!! */       return true;
         case .switch_to_project;                                show_dialog(*switch_to_project_dialog);             return true;
@@ -419,12 +361,12 @@ handle_common_editor_action :: (action: Action_Editors, placement: Editor_Placem
         case .choose_theme;                                     show_dialog(*theme_dialog);                         return true;
         case .edit_current_theme;                               edit_current_theme(placement);                      return true;
 
-        case .open_projects_directory;                          platform_open_in_explorer(projects_dir);            return true;
+        case .open_directory_with_project_files;                platform_open_in_explorer(projects_dir);            return true;
         case .open_in_terminal;                                 action_open_in_terminal();                          return true;
         case .open_global_config;                               editors_open_global_config(placement);              return true;
         case .open_project_config;                              editors_open_project_config(placement);             return true;
-        case .show_default_config;                              editors_show_default_config(placement);             return true;
-        case .show_troubleshooting_info;                        editors_show_troubleshooting_info(placement);       return true;
+        case .show_default_config_readonly;                     editors_show_default_config(placement);             return true;
+        case .show_troubleshooting_information;                 editors_show_troubleshooting_info(placement);       return true;
 
         case .go_to_line;                                       show_go_to_line_dialog();                           return true;
         case .create_new_file;                                  editors_create_new_file(placement);                 return true;
@@ -450,11 +392,11 @@ handle_common_editor_action :: (action: Action_Editors, placement: Editor_Placem
         case .go_to_previous_buffer;                            action_go_to_previous_buffer(event);                return true;
         case .go_to_next_buffer;                                action_go_to_next_buffer(event);                    return true;
 
-        case .toggle_build_panel;                               action_toggle_build_panel();                        return true;
-        case .toggle_build_panel_focus;                         action_toggle_build_panel_focus();                  return true;
+        case .build_toggle_build_panel;                         action_toggle_build_panel();                        return true;
+        case .build_toggle_build_panel_focus;                   action_toggle_build_panel_focus();                  return true;
 
         case .build_kill_running_command;                       build_kill_running_command();                       return true;
-        case .build_clear_output;                               build_clear_output();                               return true;
+        case .build_clear_build_output;                         build_clear_output();                               return true;
 
         case .switch_to_left_pane;                              switch_to_pane(.left);                              return true;
         case .switch_to_right_pane;                             switch_to_pane(.right);                             return true;
@@ -487,7 +429,7 @@ handle_common_editor_action :: (action: Action_Editors, placement: Editor_Placem
         case .center_all_pane_splitters;                        center_all_pane_splitters();                        return true;
 
         // TODO: search_in_buffer
-        case .search_in_project;
+        case .search_in_workspace;
             if active_global_widget == .editors then finder_open_from_editor(); else finder_open();                 return true;
     }
     return false;
@@ -497,18 +439,18 @@ maybe_execute_a_build_command :: (action: Action_Build) -> handled: bool {
     if action == INVALID_KEYMAP_ACTION return false;
 
     command_id := cast(s64) action;
-    assert(command_id <= config.build.commands.count, "A keymap was bound to a nonexistent build command %. Number of build commands: %. This is a bug", command_id, config.build.commands.count);
+    assert(command_id <= context.config.build.commands.count, "A keymap was bound to a nonexistent build command %. Number of build commands: %. This is a bug", command_id, context.config.build.commands.count);
 
-    if config.settings.save_all_file_backed_buffers_on_build {
-        for * buffer, buffer_id : open_buffers {
-            if is_unsaved(buffer) && buffer.has_file {
-                if !save_buffer(buffer, buffer_id) return true;
+    if context.config.settings.save_all_file_backed_buffers_on_build {
+        for * buffer : open_buffers {
+            if buffer.modified && buffer.has_file {
+                if !save_buffer(buffer) return true;
             }
         }
-    } else if config.settings.save_current_buffer_on_build {
+    } else if context.config.settings.save_current_buffer_on_build {
         editor, buffer := get_visible_editor_and_buffer();
         if editor && buffer.has_file {
-            if !save_buffer(buffer, editor.buffer_id) return true;
+            if !save_buffer(buffer) return true;
         }
     }
 
@@ -517,100 +459,137 @@ maybe_execute_a_build_command :: (action: Action_Build) -> handled: bool {
     return true;
 }
 
-init_fonts_and_dependent_things :: () {
-    push_allocator(focus_allocator);  // we sometimes call this from within a temp allocator
+load_configs_and_start_session :: (args: [] string) {
+    init(*config_snapshots.lock);
 
-    Simp.set_anti_aliasing(config.style.font_anti_aliasing);
-    Simp.set_hinting(config.style.font_hinting);
+    global_config_path := get_global_config_path();
 
-    Simp.set_show_tab_characters_in_selection(config.settings.show_tab_characters_in_selection);
-
-    font_main_size = clamp(font_main_size, MIN_FONT_SIZE, MAX_FONT_SIZE);
-    font_ui_size   = clamp(font_ui_size  , MIN_FONT_SIZE, MAX_FONT_SIZE);
-
-    delta := font_ui_size - DEFAULT_FONT_UI_SIZE;
-
-    font_ui_big_size           = clamp(DEFAULT_FONT_UI_BIG_SIZE           + delta, MIN_FONT_SIZE, MAX_FONT_SIZE);
-    font_ui_medium_size        = clamp(DEFAULT_FONT_UI_MEDIUM_SIZE        + delta, MIN_FONT_SIZE, MAX_FONT_SIZE);
-    font_ui_small_size         = clamp(DEFAULT_FONT_UI_SMALL_SIZE         + delta, MIN_FONT_SIZE, MAX_FONT_SIZE);
-    font_ui_very_small_size    = clamp(DEFAULT_FONT_UI_VERY_SMALL_SIZE    + delta, MIN_FONT_SIZE, MAX_FONT_SIZE);
-    font_icons_size            = clamp(DEFAULT_FONT_ICONS_SIZE            + delta, MIN_FONT_SIZE, MAX_FONT_SIZE);
-    font_icons_small_size      = clamp(DEFAULT_FONT_ICONS_SMALL_SIZE      + delta, MIN_FONT_SIZE, MAX_FONT_SIZE);
-    font_icons_very_small_size = clamp(DEFAULT_FONT_ICONS_VERY_SMALL_SIZE + delta, MIN_FONT_SIZE, MAX_FONT_SIZE);
-
-    font_main = Simp.get_font_at_size(loaded_fonts.main.name, loaded_fonts.main.data, cast(int) (font_main_size * dpi_scale));
-    assert(font_main != null, "Couldn't init main text font\n");
-
-    font_ui = Simp.get_font_at_size(loaded_fonts.ui.name, loaded_fonts.ui.data, cast(int) (font_ui_size * dpi_scale));
-    assert(font_ui != null, "Couldn't init main ui font\n");
-    font_ui_line_height = cast(float) font_ui.default_line_spacing;
-
-    font_ui_big = Simp.get_font_at_size(loaded_fonts.ui.name, loaded_fonts.ui.data, cast(int) (font_ui_big_size * dpi_scale));
-    assert(font_ui_big != null, "Couldn't init big ui font\n");
-    font_ui_big_line_height = cast(float) font_ui_big.default_line_spacing;
-
-    font_ui_medium = Simp.get_font_at_size(loaded_fonts.ui.name, loaded_fonts.ui.data, cast(int) (font_ui_medium_size * dpi_scale));
-    assert(font_ui_medium != null, "Couldn't init medium ui font\n");
-    font_ui_medium_line_height = cast(float) font_ui_medium.default_line_spacing;
-
-    font_ui_bold = Simp.get_font_at_size(loaded_fonts.ui_bold.name, loaded_fonts.ui_bold.data, cast(int) (font_ui_size * dpi_scale));
-    assert(font_ui_bold != null, "Couldn't init bold ui font\n");
-
-    font_ui_bold_italic = Simp.get_font_at_size(loaded_fonts.ui_bold_italic.name, loaded_fonts.ui_bold_italic.data, cast(int) (font_ui_size * dpi_scale));
-    assert(font_ui_bold != null, "Couldn't init bold italic ui font\n");
-
-    font_ui_small = Simp.get_font_at_size(loaded_fonts.ui.name, loaded_fonts.ui.data, cast(int) (font_ui_small_size * dpi_scale));
-    assert(font_ui_small != null, "Couldn't init small ui font\n");
-
-    font_ui_very_small = Simp.get_font_at_size(loaded_fonts.ui.name, loaded_fonts.ui.data, cast(int) (font_ui_very_small_size * dpi_scale));
-    assert(font_ui_very_small != null, "Couldn't init very small ui font\n");
-
-    font_icons = Simp.get_font_at_size(FONT_ICONS.name, FONT_ICONS.data, cast(int) (font_icons_size * dpi_scale));
-    assert(font_icons != null, "Couldn't init main icon font\n");
-
-    font_icons_small = Simp.get_font_at_size(FONT_ICONS.name, FONT_ICONS.data, cast(int) (font_icons_small_size * dpi_scale));
-    assert(font_icons_small != null, "Couldn't init small icon font\n");
-
-    font_icons_very_small = Simp.get_font_at_size(FONT_ICONS.name, FONT_ICONS.data, cast(int) (font_icons_very_small_size * dpi_scale));
-    assert(font_icons_very_small != null, "Couldn't init very small icon font\n");
-
-    status_bar_height = font_ui_line_height * 1.6;
-
-    // WORKAROUND:
-    // Make a dummy call with most common chars for each font so that
-    // we have all the font atlases loaded in the GPU memory once
-    // (TODO: maybe there's an easy way for Simp to only update textures on flush?)
-    COMMON_CHARS :: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789… ~!@#$%^&*()-|\"':;_+={}[]\\/`,.<>?АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчщъыьэюя¶•";
-    Simp.prepare_text(font_main,        COMMON_CHARS);
-    Simp.prepare_text(font_ui,          COMMON_CHARS);
-    Simp.prepare_text(font_ui_bold,     COMMON_CHARS);
-    Simp.prepare_text(font_ui_small,    COMMON_CHARS);
-    Simp.prepare_text(font_ui_big,      COMMON_CHARS);
-    Simp.prepare_text(font_ui_medium,   COMMON_CHARS);
-
-    common_icons: String_Builder;
-    common_icons.allocator = temp;
-    for enum_values_as_enum(Icon) {
-        char := convert_utf32_to_utf8(xx it);
-        append(*common_icons, to_string(*char));
+    // Create global config if it doesn't exist
+    if !file_exists(global_config_path) {
+        success := write_entire_file(global_config_path, DEFAULT_CONFIG_FILE_DATA);
+        if !success {
+            error_msg := tprint("Couldn't create a new config file '%'.\nIs the directory writable?", global_config_path);
+            log_error(error_msg);
+            add_user_error(error_msg);
+        }
     }
-    append(*common_icons, PEN_ICON);
-    append(*common_icons, XMARK_ICON);
-    icons_string := builder_to_string(*common_icons,, allocator = temp);
 
-    Simp.prepare_text(font_icons,            icons_string);
-    Simp.prepare_text(font_icons_small,      icons_string);
-    Simp.prepare_text(font_icons_very_small, icons_string);
+    // Load global config
+    log("Loading global config '%'", global_config_path);
+    loaded_global_config := load_config(global_config_path);
+    if !loaded_global_config.loaded {
+        log_error("Falling back to default config as global config '%' failed to load", global_config_path);
 
-    // Things that depend on char size
-    char_size             = cast(float) font_main.em_width;
-    char_x_advance        = cast(float) font_main.x_advance;
-    old_line_height       = line_height;
-    line_height           = floor(cast(float) font_main.default_line_spacing * cast(float) config.settings.line_height_scale_percent / 100.0);
-    scrollbar_width       = floor(1.5 * char_size) * config.settings.scrollbar_width_scale;
-    rounding_radius       = floor(char_size / 2);
-    rounding_radius_large = floor(char_size / 1.5);
-    rounding_radius_small = floor(char_size / 3);
+        fallback := load_default_config_fallback(global_config_path);
+
+        // Remember the invalid disk contents already processed, not the fallback defaults
+        fallback.hash = loaded_global_config.hash;
+
+        free_loaded_config(*loaded_global_config);
+        loaded_global_config = fallback;
+
+        assert(loaded_global_config.loaded);
+    }
+
+    project_config_path: string;
+    project_config_source: string;
+
+    dirs_from_args: [..] string;
+    dirs_from_args.allocator = temp;
+
+    files_from_args: [..] string;
+    files_from_args.allocator = temp;
+
+    args := focus_executable_args;
+    if args.count == 3 && args[1] == "-project" {
+        // - `focus -project "Project Name"` or `focus -project <path/to/project>` will load a project. No other arguments are allowed.
+        project := args[2];
+        if ends_with_nocase(project, ".focus-config") {
+            project_config_path = project;
+            project_config_source = "path to the config file was passed in the -project argument";
+        } else {
+            project_config_path = tprint("%/%.focus-config", projects_dir, project);
+            project_config_source = "path to the config file was derived from the project name passed in the -project argument";
+        }
+    } else if args.count >= 2 {
+        // - `focus <path1> <path2> ...` will open files or add directories to the workspace
+        for path : array_view(args, 1, args.count - 1) {
+            is_dir, success := is_directory(path);
+            if success && is_dir {
+                dir := trim_right(path, "\\/");
+
+                // If we passed a dir in and it has a .focus-config file in it, load it as a project
+                potential_config_path := find_focus_config_file_in_directory(dir);
+                if !project_config_path && file_exists(potential_config_path) {
+                    project_config_path = potential_config_path;
+                    project_config_source = "it's a .focus-config file in a directory passed in as an argument";
+                } else {
+                    array_add(*dirs_from_args, dir);
+                }
+            } else if path == "-project" {
+                add_user_error("The '-project' command line argument is used incorrectly.\nCorrect usage: focus -project <project name or path>.\nNo other arguments are allowed in this case.");
+            } else if starts_with(path, "-") {
+                add_user_error("Invalid command line parameter '%'.", path);
+            } else {
+                array_add(*files_from_args, path);
+            }
+        }
+    }
+
+    // Start a session
+    if args.count == 1 {  // no arguments passed to the editor
+        session = maybe_load_previous_session();
+
+        // Maybe load most recent project
+        if loaded_global_config.parsed_config.settings.load_most_recent_project_on_start {
+            most_recent_projects := get_most_recent_projects();
+            if most_recent_projects {
+                project_config_path = most_recent_projects[0];
+                project_config_source = "it's the most recent project and 'load_most_recent_project_on_start' is set in the global config";
+            }
+        }
+    } else {
+        session = start_fresh_session();
+    }
+
+    // Load project config, if present
+    loaded_project_config_ptr: *Loaded_Config = null;
+    if project_config_path {
+        log("Loading project config '%' (%)", project_config_path, project_config_source);
+        loaded_project_config := load_config(project_config_path);
+        if !loaded_project_config.loaded {
+            add_user_error("Couldn't load project '%'\n(%)", project_config_path, project_config_source);
+        }
+        // Get a pointer to indicate we attempted to load it regardless of errors,
+        // because passing null to the merge_and_apply_configs function indicates there's no project config at all
+        loaded_project_config_ptr = *loaded_project_config;
+    }
+
+    merge_and_apply_configs(*loaded_global_config, loaded_project_config_ptr);
+
+    // Add dirs and files
+    for < dir : dirs_from_args  add_workspace_member(dir, at_front = true);
+
+    for < path : files_from_args {
+        opened := false;
+
+        if file_exists(path) {
+            editors_open_file(path);
+            opened = true;
+        } else {
+            // Maybe the path contains a line number
+            found_colon, file, line_str := split_from_right(path, ":",, temp);
+            if found_colon {
+                line, success := parse_int(*line_str);
+                if success && line >= 0 && file_exists(file) && !is_directory(file) {
+                    editors_open_file(file, line = line);
+                    opened = true;
+                }
+            }
+        }
+
+        if !opened add_user_error("Invalid command line parameter '%'.\nAttempted to load it as a file or a directory, but it doesn't seem to exist.", path);
+    }
 }
 
 update_mouse_state :: () {
@@ -652,9 +631,9 @@ update_mouse_state :: () {
 
     if mouse.wheel_y_mode == .sizing_font {
         if Input.mouse_wheel_delta.vertical < 0 {
-            decrease_font_size();
+            zoom_out();
         } else if Input.mouse_wheel_delta.vertical > 0 {
-            increase_font_size();
+            zoom_in();
         }
     } else if mouse.wheel_y_mode == .scrolling {
         if shift_pressed() {
@@ -665,7 +644,7 @@ update_mouse_state :: () {
         }
     }
     mouse.smooth_scroll = (mouse.scroll_y_delta % 120) == 0;  // @Robustness: hard-coded typical delta, but it really should be ok for now
-    if !config.settings.smooth_scrolling then mouse.smooth_scroll = false;
+    if !context.config.settings.smooth_scrolling then mouse.smooth_scroll = false;
 
     update_button :: (button: *Mouse_Button_State, key: Input.Key_Code) {
         button.is_down       = key_state(key) & .DOWN  != 0;  // NOTE: this doesn't include just_pressed!
@@ -714,38 +693,6 @@ open_another_editor_instance :: () {
         kill_children := true;
     }
     create_process(*new_window_process, .. focus_executable_args, "", capture_and_return_output = false, arg_quoting = Process_Argument_Quoting.QUOTE_IF_NEEDED, kill_process_if_parent_exits = kill_children);
-}
-
-increase_font_size :: () {
-    should_reinit_fonts: bool;
-    if (font_main_size + 1) <= MAX_FONT_SIZE {
-        font_main_size += 1;
-        should_reinit_fonts = true;
-    }
-    if (font_ui_size + 1) <= MAX_FONT_SIZE {
-        font_ui_size += 1;
-        should_reinit_fonts = true;
-    }
-    if should_reinit_fonts init_fonts_and_dependent_things();
-}
-
-decrease_font_size :: () {
-    should_reinit_fonts: bool;
-    if (font_main_size - 1) >= MIN_FONT_SIZE {
-        font_main_size -= 1;
-        should_reinit_fonts = true;
-    }
-    if (font_ui_size - 1) >= MIN_FONT_SIZE {
-        font_ui_size -= 1;
-        should_reinit_fonts = true;
-    }
-    if should_reinit_fonts init_fonts_and_dependent_things();
-}
-
-reset_font_size_to_default :: () {
-    font_main_size = default_font_main_size;
-    font_ui_size   = default_font_ui_size;
-    init_fonts_and_dependent_things();
 }
 
 panic :: (format_string: string, args: .. Any, exit_code : s32 = 1) {
@@ -799,6 +746,25 @@ ctrl_or_cmd_pressed :: inline () -> bool {
     }
 }
 
+adjust_viewports_for_line_height_change :: (previous_line_height: *float) {
+    current_line_height := get_line_height();
+    if current_line_height == previous_line_height.* return;
+
+    if previous_line_height.* > 0 {
+        scale := current_line_height / previous_line_height.*;
+
+        for * editor : open_editors {
+            editor.viewport.glue_point.offset_within_line =
+                xx (editor.viewport.glue_point.offset_within_line * scale);
+
+            editor.viewport.top = xx (editor.viewport.top * scale);
+            editor.viewport.scroll_y.target = editor.viewport.top;
+        }
+    }
+
+    previous_line_height.* = current_line_height;
+}
+
 update_window_size :: (w: s64, h: s64) {
     window_width  = w;
     window_height = h;
@@ -807,7 +773,7 @@ update_window_size :: (w: s64, h: s64) {
     new_dpi_scale := platform_get_dpi_scale(window);
     if new_dpi_scale != dpi_scale {
         dpi_scale = new_dpi_scale;
-        init_fonts_and_dependent_things();
+        refresh_fonts();
     }
 }
 
@@ -859,6 +825,8 @@ fullscreen_state: Saved_Window_Info;
 redraw_requested := true;  // set to true to render the first frame
 should_quit      := false;
 
+should_reload_workspace := false;
+
 frame_time:   Apollo_Time;          // ever-increasing time since start in seconds
 frame_time64: float64;              // for when we don't need as much precision
 frame_dt: float64 = MAX_FRAME_DT;   // time delta since the last frame
@@ -908,70 +876,7 @@ Mouse_Button_State :: struct {
 
 WHEEL_SENSITIVITY :: 1.0;
 
-PEN_ICON            :: #run to_string(*convert_utf32_to_utf8(0xf304));
-CASE_SENSITIVE_ICON :: #run to_string(*convert_utf32_to_utf8(0xf031));
-WHOLE_WORD_ICON     :: #run to_string(*convert_utf32_to_utf8(0xe4ba));
-REGEX_SEARCH_ICON   :: #run to_string(*convert_utf32_to_utf8(0xf621));
-BULLET_ICON         :: #run to_string(*convert_utf32_to_utf8(0x2022));
-XMARK_ICON          :: #run to_string(*convert_utf32_to_utf8(0xf057));
 
-font_main:             *Simp.Dynamic_Font;
-font_ui:               *Simp.Dynamic_Font;
-font_ui_bold:          *Simp.Dynamic_Font;
-font_ui_bold_italic:   *Simp.Dynamic_Font;
-font_ui_big:           *Simp.Dynamic_Font;
-font_ui_small:         *Simp.Dynamic_Font;
-font_ui_very_small:    *Simp.Dynamic_Font;
-font_ui_medium:        *Simp.Dynamic_Font;
-font_icons:            *Simp.Dynamic_Font;
-font_icons_small:      *Simp.Dynamic_Font;
-font_icons_very_small: *Simp.Dynamic_Font;
-
-DEFAULT_FONT_MAIN_SIZE             :: 14;
-DEFAULT_FONT_UI_SIZE               :: 15;
-DEFAULT_FONT_UI_BIG_SIZE           :: 28;
-DEFAULT_FONT_UI_MEDIUM_SIZE        :: 18;
-DEFAULT_FONT_UI_SMALL_SIZE         :: 14;
-DEFAULT_FONT_UI_VERY_SMALL_SIZE    :: 12;
-DEFAULT_FONT_ICONS_SIZE            :: 16;
-DEFAULT_FONT_ICONS_SMALL_SIZE      :: 12;
-DEFAULT_FONT_ICONS_VERY_SMALL_SIZE :: 8;
-
-loaded_fonts: struct {
-    main:           Loaded_Font = FONT_MAIN;
-    ui:             Loaded_Font = FONT_UI;
-    ui_bold:        Loaded_Font = FONT_UI_BOLD;
-    ui_bold_italic: Loaded_Font = FONT_UI_BOLD_ITALIC;
-};
-
-// can be changed in the config file
-default_font_main_size  := DEFAULT_FONT_MAIN_SIZE;
-default_font_ui_size    := DEFAULT_FONT_UI_SIZE;
-
-// when changing font size, we change font_main_size and font_ui_size and then derive the other ones from it
-font_main_size             := DEFAULT_FONT_MAIN_SIZE;
-font_ui_size               := DEFAULT_FONT_UI_SIZE;
-font_ui_big_size           := DEFAULT_FONT_UI_BIG_SIZE;
-font_ui_medium_size        := DEFAULT_FONT_UI_MEDIUM_SIZE;
-font_ui_small_size         := DEFAULT_FONT_UI_SMALL_SIZE;
-font_ui_very_small_size    := DEFAULT_FONT_UI_VERY_SMALL_SIZE;
-font_icons_size            := DEFAULT_FONT_ICONS_SIZE;
-font_icons_small_size      := DEFAULT_FONT_ICONS_SMALL_SIZE;
-font_icons_very_small_size := DEFAULT_FONT_ICONS_VERY_SMALL_SIZE;
-
-// Depend on font size
-char_size:                  float;
-char_x_advance:             float;
-line_height:                float;
-old_line_height:            float;  // to track font changes
-font_ui_line_height:        float;
-font_ui_big_line_height:    float;
-font_ui_medium_line_height: float;
-rounding_radius:            float;
-rounding_radius_large:      float;
-rounding_radius_small:      float;
-scrollbar_width:            float;
-status_bar_height:          float;
 
 // This will be set to `true` in `refresh_config()` to signal that the
 // next window resize event should be handled even if the window doesn't actually
@@ -981,9 +886,15 @@ dont_ignore_next_window_resize := false;
 
 Mods :: Input.Event.Modifier_Flags;
 
-project_dirs:  [..] Project_Dir;
-project_files: [..] string;  // individual files added to project
+workspace_members: [..] Workspace_Member;
 unique_project_dirs: [..] string;
+
+Workspace_Member :: struct {
+    path: string;
+    name: string;           // a view into path
+    path_prefix_len: s64;   // display prefix for directory members
+    is_directory: bool;
+}
 
 active_global_widget: Active_Global_Widget = .editors;
 
@@ -1003,12 +914,6 @@ Active_Global_Widget :: enum {
     kill_running_command_dialog;
     theme_dialog;
     language_dialog;
-}
-
-Project_Dir :: struct {
-    path: string;          // e.g. "C:/projects/focus"
-    path_prefix_len: s64;  // in this case the length of "C:/projects/"
-    name: string;          // a view into path
 }
 
 Builtin_Theme :: struct {
@@ -1052,28 +957,33 @@ focus_allocator: Allocator;
 #load "pointer_image.jai";
 #load "files.jai";
 #load "file_filters.jai";
-#load "workspace.jai";
 #load "file_watcher.jai";
+#load "fonts.jai";
+#load "workspace.jai";
 #load "config.jai";
 #load "config_parser.jai";
 #load "config_migrator.jai";
+#load "config_snapshot.jai";
 #load "colors.jai";
 #load "keymap.jai";
 #load "session.jai";
 #load "projects.jai";
-#load "meow_hash.jai";
+#load "hash.jai";
 #load "user_messages.jai";
 #load "deferred_actions.jai";
 #load "history.jai";
+#load "registry.jai";
 
 #load "utils/array.jai";
 #load "utils/aho_corasick.jai";
 #load "utils/char.jai";
 #load "utils/fifo_queue.jai";
+#load "utils/fuzzy_match.jai";
 #load "utils/ring_buffer.jai";
 #load "utils/utils.jai";
 #load "utils/unicode.jai";
 #load "utils/rw_lock.jai";
+#load "utils/threadsafe_table.jai";
 
 #load "widgets/generic_choice_dialog.jai";
 #load "widgets/generic_confirm_dialog.jai";
@@ -1152,6 +1062,7 @@ focus_allocator: Allocator;
 
 using Basic :: #import "Basic"()(MEMORY_DEBUGGER = DEBUG);
 #import "Atomics";
+#import "Bucket_Array";
 #import "Compiler";
 #import "File";
 #import "File_Utilities";
@@ -1164,8 +1075,8 @@ using Basic :: #import "Basic"()(MEMORY_DEBUGGER = DEBUG);
 #import "System";
 #import "String";
 #import "Sort";
-#import "Simple_Bucket_Array";
 #import "Thread";
+#import "Text_File_Handler";
 #import "Unicode";
 #import "Window_Creation";
 #import "Hash_Table";
@@ -1188,50 +1099,11 @@ Input :: #import "Input";
 
 MAX_BUFFER_SIZE_FOR_HIGHLIGHTS :: 5 * 1024 * 1024;
 
-#scope_file
-
-MODS_NONE           :: #run Mods.{}.packed;
-MODS_CTRL           :: #run Mods.{ ctrl_pressed  = true }.packed;
-MODS_ALT            :: #run Mods.{ alt_pressed   = true }.packed;
-MODS_SHIFT          :: #run Mods.{ shift_pressed = true }.packed;
-MODS_ALT_SHIFT      :: #run Mods.{ alt_pressed  = true, shift_pressed = true }.packed;
-MODS_CTRL_SHIFT     :: #run Mods.{ ctrl_pressed = true, shift_pressed = true }.packed;
-MODS_CTRL_ALT       :: #run Mods.{ ctrl_pressed = true, alt_pressed   = true }.packed;
-MODS_CTRL_ALT_SHIFT :: #run Mods.{ ctrl_pressed = true, alt_pressed   = true, shift_pressed = true }.packed;
-
-
-#scope_export
-
 MIN_WINDOW_WIDTH  :: 100;
 MIN_WINDOW_HEIGHT :: 100;
 
 DOUBLE_CLICK_SPEED     :: 0.3;  // how many seconds between clicks to consider it a double click
 DOUBLE_CLICK_TOLERANCE :: 2;    // how many pixels between the click locations are allowed
-
-// Embed default fonts
-FONT_MAIN           :: #run load_font("FiraCode-Retina.ttf");
-FONT_UI             :: #run load_font("OpenSans-Regular.ttf");
-FONT_UI_BOLD        :: #run load_font("OpenSans-SemiBold.ttf");
-FONT_UI_BOLD_ITALIC :: #run load_font("OpenSans-SemiBoldItalic.ttf");
-FONT_ICONS          :: #run load_font("font-awesome/Font Awesome 6 Free-Solid-900.otf");
-
-#scope_file
-
-load_font :: (name: string) -> Loaded_Font {
-    path := tprint("fonts/%", name);
-    data, success := read_entire_file(path);
-    assert(success, "Couldn't load font '%'", path);
-
-    return Loaded_Font.{ name = name, data = data};
-}
-
-#scope_export
-
-MIN_FONT_SIZE :: 4;
-MAX_FONT_SIZE :: 90;
-
-DEBUG_MEMORY_LEAKS :: false;
-
 
 #if OS == .LINUX {
     /*
@@ -1253,3 +1125,18 @@ DEBUG_MEMORY_LEAKS :: false;
     #program_export
     __chkstk_darwin :: () #c_call {}
 }
+
+
+#scope_file
+
+MODS_NONE           :: #run Mods.{}.packed;
+MODS_CTRL           :: #run Mods.{ ctrl_pressed  = true }.packed;
+MODS_ALT            :: #run Mods.{ alt_pressed   = true }.packed;
+MODS_SHIFT          :: #run Mods.{ shift_pressed = true }.packed;
+MODS_ALT_SHIFT      :: #run Mods.{ alt_pressed  = true, shift_pressed = true }.packed;
+MODS_CTRL_SHIFT     :: #run Mods.{ ctrl_pressed = true, shift_pressed = true }.packed;
+MODS_CTRL_ALT       :: #run Mods.{ ctrl_pressed = true, alt_pressed   = true }.packed;
+MODS_CTRL_ALT_SHIFT :: #run Mods.{ ctrl_pressed = true, alt_pressed   = true, shift_pressed = true }.packed;
+
+
+DEBUG_MEMORY_LEAKS :: false;

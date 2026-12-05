@@ -139,9 +139,10 @@ platform_get_save_file_name :: (file_name := "") -> string /* temp */, success: 
     ofn.lpstrTitle  = utf8_to_wide(tprint("Choose where to save '%'", name),, allocator = temp);
     ofn.Flags       = OFN_NOCHANGEDIR;
 
-    for dir : project_dirs {
-        if dir.path {
-            ofn.lpstrInitialDir = utf8_to_wide(dir.path,, allocator = temp);
+    for workspace_members {
+        if !it.is_directory continue;
+        if it.path {
+            ofn.lpstrInitialDir = utf8_to_wide(it.path,, allocator = temp);
             break;
         }
     }
@@ -255,8 +256,8 @@ platform_open_in_terminal :: (path: string) {
         path_backslashes.count -= 1;
     }
 
-    if config.settings.terminal_command {
-        command_string := replace(config.settings.terminal_command, "%s", path_backslashes,, allocator = temp);
+    if context.config.settings.terminal_command {
+        command_string := replace(context.config.settings.terminal_command, "%s", path_backslashes,, allocator = temp);
         arguments := break_command_into_strings(command_string);
         defer array_reset(*arguments);
         if arguments {
@@ -318,7 +319,7 @@ platform_path_contains :: inline (path: string, subpath: string) -> bool {
 platform_set_border_color :: () {
     using DwmAttribute;
     col : u32 = 0xFFFFFFFF;
-    if config.settings.colored_titlebar {
+    if context.config.settings.colored_titlebar {
         background := map_color_to_vec4(Color.BACKGROUND_0);
         r : u32 = cast(u32)(background.x * 255.0);
         g : u32 = cast(u32)(background.y * 255.0);
@@ -331,7 +332,7 @@ platform_set_border_color :: () {
     }
     DwmSetWindowAttribute(window, CAPTION_COLOR, *col, size_of(u32));
 
-    darkmode := ifx config.settings.dark_titlebar then 1 else 0;
+    darkmode := ifx context.config.settings.dark_titlebar then 1 else 0;
     DwmSetWindowAttribute(window, USE_IMMERSIVE_DARK_MODE, *darkmode, size_of(type_of(darkmode)));
 }
 

@@ -26,10 +26,9 @@ apply_selected_language :: (_: Editor_Placement) {
     if !buffer return;
 
     result := filtered[selected];
-    buffer.lang = result.details.value;
+    set_buffer_language(buffer, result.details.value);
 
     retokenize(buffer);
-    recalculate_settings(buffer);
     if !buffer.indentation.was_manually_set {
         buffer.indentation.type = get_default_indent_using(buffer);
         buffer.indentation.size = 0;
@@ -49,7 +48,7 @@ language_dialog_refresh_entries :: (filter: Fuzzy_Filter) {
     langs := #run get_available_language_list();
 
     for * lang: langs {
-        score, highlights := fuzzy_match(lang.name, filter);
+        score, _, highlights := fuzzy_match(lang.name, filter, want_highlights = true);
         if score <= 0 && filter.full_string continue;
 
         entry := array_add(*filtered);

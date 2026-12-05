@@ -1,246 +1,592 @@
+#add_context config: *Config;
+#add_context config_snapshot: *Config_Snapshot;
+#add_context buffer_settings_cache: Buffer_Settings_Cache;
+
 // Increment this if your PR adds a setting, color or default keybinding (and amend the relevant array
 // in config_migrator.jai).  You don't need to increase it for each such change; once per PR is best.
-CURRENT_CONFIG_VERSION :: 33;
+CURRENT_CONFIG_VERSION :: 34;
 
-load_global_config :: (fallback_to_default_on_failure := false, force := false) -> success: bool, changed: bool, there_were_warnings: bool {
-    config_path := tprint("%/global.focus-config", config_dir);
-    start_watching_file_if_not_already(config_path);
-
-    if !file_exists(config_path) {
-        // Create one with default contents
-        success := write_entire_file(config_path, DEFAULT_CONFIG_FILE_DATA);
-        if !success panic_messagebox("Couldn't create a new config file '%'.\nIs the directory writable?", config_path);
-    }
-
-    loaded_config, changed := load_config(config_path, *global_config, force = force);
-    if !changed && !force return true, false, false;
-
-    if loaded_config.loaded {
-        // Merge into an empty config
-        config = Config.{};
-        reset_color_map_to_default();
-        merge_configs(*config, loaded_config.parsed_config);
-        apply_config();
-        free_loaded_config(*global_config);
-        global_config = loaded_config;
-        return true, true, loaded_config.there_were_warnings;
-    } else {
-        if fallback_to_default_on_failure {
-            config = DEFAULT_CONFIG;
-            apply_config();
-        }
-        global_config.hash = loaded_config.hash;
-        free_loaded_config(*loaded_config);
-        return false, false, false;
-    }
+get_global_config_path :: inline () -> string /* temp */ {
+    return tprint("%/global.focus-config", config_dir);
 }
 
-load_project_config :: (file_path: string, force := false) -> success: bool, changed: bool, there_were_warnings: bool {
-    assert(file_path != "", "Attempting to load project config from an empty path. This is a bug.");
+load_config :: (config_path: string) -> Loaded_Config {
+    file_data, success_read := read_entire_file(config_path,, temp);
+    if !success_read {
+        error_msg := tprint("Couldn't read the config file '%'", config_path);
+        log_error(error_msg);
+        add_user_error(error_msg);
+        return .{};
+    }
+    return load_config(config_path, file_data);
+}
 
-    config_path := copy_string(file_path,, temp);
-    path_overwrite_separators(config_path, #char "/");
+load_config :: (config_path: string, file_contents: string) -> Loaded_Config {
+    loaded_config: Loaded_Config;
+    loaded_config.memory_pool = New(Flat_Pool);
 
-    start_watching_file_if_not_already(config_path);
+    push_allocator(allocator_of(loaded_config.memory_pool));
 
-    loaded_config, changed := load_config(config_path, *project_config, force);
-    if !changed && !force return true, false, false;
+    path := copy_string(config_path);
+    file_data := copy_string(file_contents);
 
-    if loaded_config.loaded {
-        // Merge into an empty config, starting from a loaded global config
-        if global_config.loaded {
-            config = Config.{};
-            reset_color_map_to_default();
-            merge_configs(*config, global_config.parsed_config);
+    // Convert to absolute path if we can
+    abs_path, ok := get_absolute_path(path,, temp);
+    if ok then path = copy_string(abs_path);
+    path_overwrite_separators(path, #char "/");
+    loaded_config.path = path;
+    loaded_config.hash = calculate_hash(to_bytes(file_data));
+
+    // Attempt a migration
+    migrated, new_file_data := maybe_migrate_config(path, file_data);
+    if migrated {
+        // Try parsing after migration to verify it's OK
+        result := parse_config(path, path, new_file_data);
+        if !result.success {
+            add_user_error("We attempted to migrate config file '%' to version [%],\nbut it doesn't parse after migration. Please migrate manually using the default config as a reference.", path, CURRENT_CONFIG_VERSION);
+            return loaded_config;
+        }
+
+        // All good
+        write_entire_file(tprint("%.bak", path), file_data);
+        file_data = new_file_data;
+
+        // Replace the old config's file
+        success := write_entire_file(path, new_file_data);
+        if success {
+            loaded_config.hash = calculate_hash(to_bytes(new_file_data));
+            add_success_message("Config file '%' has been migrated to version [%]", path, CURRENT_CONFIG_VERSION);
         } else {
-            config = DEFAULT_CONFIG;
+            add_user_error("We migrated config file '%' to version [%],\nbut could't save the file. Is it writable?", path, CURRENT_CONFIG_VERSION);
         }
-        // Now mix in the project config
-        merge_configs(*config, loaded_config.parsed_config);
-        apply_config();
-
-        changed := loaded_config.hash != project_config.hash;
-        free_loaded_config(*project_config);
-        project_config = loaded_config;
-
-        add_to_most_recent_projects(file_path);
-
-        return true, changed, loaded_config.there_were_warnings;
-    } else {
-        project_config.hash = loaded_config.hash;
-        free_loaded_config(*loaded_config);
-        return false, false, false;
     }
+
+    parse_result := parse_config(path, path, file_data);
+    if !parse_result.success {
+        if !parse_result.error_msg then panic_messagebox("No error message on a config error. This is a bug.");
+        add_user_error(parse_result.error_msg, tag = .config);
+        return loaded_config;
+    }
+    if parse_result.warnings {
+        add_success_message(tprint("Config file % loaded with warnings", path), dismiss_in_seconds = 30, tag = .config);
+        for parse_result.warnings add_user_warning(it, dismiss_in_seconds = 30, tag = .config);
+    }
+
+    if parse_result.config.theme {
+        if parse_result.config.theme != "default" {
+            loaded_config.theme_path = copy_string(get_theme_path_from_name(parse_result.config.theme));
+        }
+
+        theme_result := load_theme(parse_result.config.theme, save_migration = true);
+        if theme_result.success {
+            parse_result.config.colors = theme_result.config.colors;
+        } else {
+            add_user_error(theme_result.error_msg, tag = .config);
+            parse_result.config.theme = "";
+        }
+        for theme_result.warnings add_user_warning(it, dismiss_in_seconds = 30, tag = .config);
+    }
+
+    loaded_config.loaded = true;
+    loaded_config.parsed_config = parse_result.config;
+
+    return loaded_config;
 }
+
+// Only used when global config fails to load or parse
+load_default_config_fallback :: (config_path: string) -> Loaded_Config {
+    loaded_config: Loaded_Config;
+    loaded_config.memory_pool = New(Flat_Pool);
+
+    allocator := Allocator.{ proc = flat_pool_allocator_proc, data = loaded_config.memory_pool };
+    push_allocator(allocator);
+
+    loaded_config.path = copy_string(config_path);
+
+    parse_result := parse_config(loaded_config.path, loaded_config.path, DEFAULT_CONFIG_FILE_DATA);
+
+    loaded_config.parsed_config = parse_result.config;
+    loaded_config.loaded = true;
+
+    return loaded_config;
+}
+
+// Parsed data uses the caller's pool or temporary allocator. Diagnostics use temporary storage.
+load_theme :: (name: string, path := "", save_migration := false) -> Config_Parse_Result {
+    result: Config_Parse_Result;
+
+    if name == "default" {
+        for color_id: 0..COLOR_MAP_SIZE-1 {
+            array_add(*result.config.colors, .{ color_id = cast(Color) color_id, color = DEFAULT_CONFIG.style.colors[color_id] });
+        }
+        result.success = true;
+        return result;
+    }
+
+    theme_path := ifx path then path else get_theme_path_from_name(name);
+    file_data, success := read_entire_file(theme_path);
+    if !success {
+        result.error_msg = tprint("Couldn't read theme file '%'", theme_path);
+        return result;
+    }
+
+    migrated, new_file_data := maybe_migrate_config(theme_path, file_data);
+    result = parse_config(name, theme_path, ifx migrated then new_file_data else file_data, as_theme = true);
+    if !result.success return result;
+
+    if migrated && save_migration {
+        backup_path := tprint("%.bak", theme_path);
+        if !write_entire_file(backup_path, file_data) {
+            array_add(*result.warnings, tprint("Theme file '%' was migrated in memory, but couldn't be backed up to '%'. The original file was not changed.", theme_path, backup_path));
+        } else if !write_entire_file(theme_path, new_file_data) {
+            array_add(*result.warnings, tprint("Theme file '%' was migrated in memory, but couldn't be saved. Is it writable?", theme_path));
+        }
+    }
+
+    return result;
+}
+
+merge_and_apply_configs :: (new_global: *Loaded_Config, new_project: *Loaded_Config = null) -> changed: bool {
+    log("Merging configs. Global: '%', Project: '%'", new_global.path, ifx new_project then new_project.path else "-");
+
+    new_config: Config;
+    new_config.style = DEFAULT_CONFIG.style;
+    new_config.memory_pool = New(Flat_Pool);
+    pool_allocator := allocator_of(new_config.memory_pool);
+
+    if new_global.loaded {
+        merge_configs(*new_config, new_global.parsed_config);
+    } else {
+        log_error("Using previous global config because new one (%) failed to load", new_global.path);
+        merge_configs(*new_config, global_config.parsed_config);
+    }
+
+    if new_project && new_project.loaded {
+        log("Using project config '%'", new_project.path);
+        merge_configs(*new_config, new_project.parsed_config);
+        new_config.project_path = copy_string(new_project.path,, pool_allocator);
+    }
+    else if new_project && !new_project.loaded {
+        if project_config.loaded {
+            log_error("Using previous project config version because the new one (%) failed to load", new_project.path);
+            merge_configs(*new_config, project_config.parsed_config);
+            new_config.project_path = copy_string(project_config.path,, pool_allocator);
+        } else {
+            log_error("Not using project config because it failed to load and there was no previous version");
+        }
+    }
+
+    clamp_config_values(*new_config);
+
+    // Replace the config if changed
+    diff: Config_Diff;
+    if context.config {
+        diff = get_config_diff(context.config, new_config);
+    } else {
+        // We don't have any config yet
+        diff.changed = true;
+        diff.settings_changed = true;
+        diff.build_config_changed = true;
+        diff.style_changed = true;
+        diff.font_resources_changed = true;
+    }
+
+    // Remember this before transferring ownership out of new_project.
+    remember_project := new_project && new_project.loaded;
+
+    // Keep the latest parsed sources even when their changes are masked by overrides.
+    replace_loaded_config(*global_config,  new_global);
+    replace_loaded_config(*project_config, new_project);
+
+    start_watching_config_themes();
+
+    if diff.changed {
+        if remember_project then add_to_most_recent_projects(project_config.path);
+
+        build_comment_words_automaton(*new_config,, pool_allocator);
+        replace_and_apply_config(new_config, diff);
+    }
+    else {
+        log("Merged config unchanged, skip applying");
+        free_config(*new_config);
+    }
+
+    return diff.changed;
+}
+
+#scope_file
+
+clamp_config_values :: (new_config: *Config) {
+    settings := *new_config.settings;
+
+    Clamp(*settings.tab_size, 1, 100);
+    settings.search_max_results = max(settings.search_max_results, 1);
+
+    Clamp(*settings.line_height_scale_percent,  50,  1000);
+    Clamp(*settings.build_panel_height_percent, 10,  100);
+    Clamp(*settings.build_panel_width_percent,  10,  100);
+
+    Clamp(*settings.scrollbar_width_scale, 0.0, 10.0);
+    Clamp(*settings.scrollbar_min_opacity, 0.0,  1.0);
+    Clamp(*settings.scrollbar_max_opacity, settings.scrollbar_min_opacity,  1.0);
+
+    Clamp(*settings.scrollbar_fade_in_sensitivity,    0.0, 100.0);
+    Clamp(*settings.scrollbar_fade_out_delay_seconds, 0.0, 1000.0);
+
+    Clamp(*settings.cursor_position_after_jump, 0.0, 1.0);
+
+    if settings.window_width  != -1    Clamp(*settings.window_width,  100, 10000);
+    if settings.window_height != -1    Clamp(*settings.window_height, 100, 3000);
+    if settings.window_x      != -1000 Clamp(*settings.window_x,     -500, 10000);
+    if settings.window_y      != -1000 Clamp(*settings.window_y,     -500, 3000);
+
+    Clamp(*new_config.style.font_size,    MIN_FONT_SIZE, MAX_FONT_SIZE);
+    Clamp(*new_config.style.font_ui_size, MIN_FONT_SIZE, MAX_FONT_SIZE);
+}
+
+replace_and_apply_config :: (new_config: Config, diff: Config_Diff) {
+    if context.config {
+        if (context.config.settings.show_line_numbers != new_config.settings.show_line_numbers || diff.file_specific_settings_changed) {
+            force_show_line_numbers = .{};
+        }
+        if (context.config.settings.draw_indent_guides != new_config.settings.draw_indent_guides || diff.file_specific_settings_changed) {
+            force_draw_indent_guides = .{};
+        }
+    }
+
+    publish_new_config_snapshot(new_config);
+
+    new_snapshot := acquire_current_config_snapshot();
+    release_config_snapshot(context.config_snapshot);
+    context_set_config_snapshot(new_snapshot);
+
+    // Apply new config
+
+    if diff.style_changed {
+        apply_colors(context.config.style);
+    }
+
+    if diff.font_resources_changed {
+        apply_fonts(context.config.style);
+    }
+
+    if diff.font_rendering_changed {
+        refresh_fonts();
+    }
+
+    if diff.settings_changed {
+        Simp.set_show_tab_characters_in_selection(context.config.settings.show_tab_characters_in_selection);
+        if !context.config.settings.vim_mode {
+            for * open_editors { it.vim = .{}; }
+        }
+    }
+
+    if diff.search_max_results_changed then finder.need_to_refresh_results = true;
+
+    // Update languages before any settings-dependent refreshes.
+    if diff.file_associations_changed {
+        for * buffer : open_buffers {
+            if !buffer.has_file continue;
+            lang := get_lang_from_path(buffer.file.full_path);
+            if lang != buffer.lang {
+                set_buffer_language(buffer, lang);
+            }
+        }
+    }
+
+    if diff.tab_size_changed {
+        // Refresh all editors which have line wrap on
+        for * editor : open_editors {
+            buffer := get_buffer(editor.buffer_id);
+            if line_wrap_is_active(editor) then rescan_for_wrapped_lines(editor, buffer);
+        }
+    }
+
+    if diff.settings_changed || diff.file_specific_settings_changed {
+        build_panel_width  = context.config.settings.build_panel_width_percent  / 100.0;
+        build_panel_height = context.config.settings.build_panel_height_percent / 100.0;
+        build_panel_height_anim.target = build_panel_height;
+        build_panel_set_line_wrap(context.config.settings.build_panel_line_wrap_always_on);
+
+        // In case indentation rules changed, refresh them for all open editors
+        for editor : open_editors {
+            buffer := get_buffer(editor.buffer_id);
+
+            maybe_detect_and_set_indentation(buffer);
+        }
+    }
+
+    if diff.workspace_members_changed || diff.allow_ignore_changed {
+        if unsaved_buffers_exist() {
+            clear_user_messages();
+            if diff.workspace_members_changed then add_user_warning("Workspace members have changed in the config.\nWorkspace will need to reload, however there are unsaved changes.", tag = .workspace);
+            if diff.allow_ignore_changed      then add_user_warning("Workspace ignore rules have changed in the config.\nWorkspace will need to reload, however there are unsaved changes.", tag = .workspace);
+        }
+        should_reload_workspace = true;
+    }
+
+
+    if !context.config.settings.enable_temporary_editors then make_all_editors_permanent();
+
+    if diff.build_config_changed {
+        commands_refresh_after_config_change();
+    }
+
+    dont_ignore_next_window_resize = true;
+
+    platform_apply_config();
+
+    {
+        editor_id := get_active_editor_id();
+        if editor_id < 0 then editor_id = get_visible_editor_id(editors.active_pane);
+
+        buffer_id := ifx editor_id >= 0 then get_editor(editor_id).buffer_id else -1;
+        update_window_title(buffer_id);
+    }
+
+    array_reset_keeping_memory(*active_hold_actions);  // NOTE: this doesn't actually stop the actions, it's just here so that we don't
+                                                       //       keep pointers to old keymaps when the config is reloaded
+    array_reset_keeping_memory(*key_sequence_input.potential_multipart_matches);
+    array_reset_keeping_memory(*key_sequence_input.new_multipart_matches);
+    key_sequence_input.active_sequence_length = 0;
+}
+
+Config_Diff :: struct {
+    changed:                         bool;
+
+    workspace_members_changed:       bool;
+    allow_ignore_changed:            bool;
+    file_associations_changed:       bool;
+
+    settings_changed:                bool;
+    comment_highlight_words_changed: bool;
+    file_specific_settings_changed:  bool;
+    tab_size_changed:                bool;
+    search_max_results_changed:      bool;
+
+    keymap_changed:                  bool;
+    build_config_changed:            bool;
+
+    style_changed:                   bool;
+    font_resources_changed:          bool;
+    font_rendering_changed:          bool;
+
+    linux_config_changed:            bool;
+
+    project_changed:                 bool;
+}
+
+
+get_config_diff :: (old: Config, new: Config) -> Config_Diff {
+    diff: Config_Diff;
+
+    diff.workspace_members_changed       = workspace_members_changed(old, new);
+    diff.allow_ignore_changed            = allow_ignore_changed(old, new);
+    diff.file_associations_changed       = file_associations_changed(old, new);
+
+    diff.settings_changed                = settings_changed(old, new);
+    diff.comment_highlight_words_changed = comment_highlight_words_changed(old, new);
+    diff.file_specific_settings_changed  = file_specific_settings_changed(old, new);
+    diff.tab_size_changed                = old.settings.tab_size != new.settings.tab_size;
+    diff.search_max_results_changed      = old.settings.search_max_results != new.settings.search_max_results;
+
+    diff.keymap_changed                  = keymap_changed(old, new);
+    diff.build_config_changed            = build_config_changed(old, new);
+
+    diff.style_changed                   = style_changed(old, new);
+    diff.font_resources_changed          = font_resources_changed(old, new);
+    diff.font_rendering_changed          = diff.font_resources_changed || font_rendering_changed(old, new);
+
+    diff.linux_config_changed            = linux_config_changed(old, new);
+
+    diff.project_changed                 = old.project_path != new.project_path;
+
+    diff.changed =
+        diff.workspace_members_changed ||
+        diff.allow_ignore_changed ||
+        diff.file_associations_changed ||
+        diff.settings_changed ||
+        diff.comment_highlight_words_changed ||
+        diff.file_specific_settings_changed ||
+        diff.keymap_changed ||
+        diff.build_config_changed ||
+        diff.style_changed ||
+        diff.font_resources_changed ||
+        diff.font_rendering_changed ||
+        diff.linux_config_changed ||
+        diff.project_changed;
+
+
+    return diff;
+}
+
+workspace_members_changed :: (old: Config, new: Config) -> changed: bool {
+    // Even if the workspace members are reordered we still want to refresh workspace
+    return !arrays_are_equal(old.workspace.members, new.workspace.members);
+}
+
+allow_ignore_changed :: (old: Config, new: Config) -> changed: bool {
+    return
+        old.settings.respect_gitignore != new.settings.respect_gitignore ||
+        !arrays_contain_the_same_items(old.workspace.include, new.workspace.include) ||
+        !arrays_contain_the_same_items(old.workspace.allow,   new.workspace.allow) ||
+        !arrays_contain_the_same_items(old.workspace.ignore,  new.workspace.ignore);
+}
+
+file_associations_changed :: (old: Config, new: Config) -> changed: bool {
+    return !arrays_are_equal(new.workspace.file_associations, old.workspace.file_associations);
+}
+
+settings_changed :: (old: Config, new: Config) -> changed: bool {
+    #insert -> string {
+        b: String_Builder;
+        for setting : type_info(Settings).members {
+            print_to_builder(*b, "if new.settings.%1 != old.settings.%1  return true;\n", setting.name);
+        }
+        return builder_to_string(*b);
+    }
+    return false;
+}
+
+comment_highlight_words_changed :: (old: Config, new: Config) -> changed: bool {
+    return old.settings.comment_highlight_words1 != new.settings.comment_highlight_words1 ||
+           old.settings.comment_highlight_words2 != new.settings.comment_highlight_words2 ||
+           old.settings.comment_highlight_words3 != new.settings.comment_highlight_words3 ||
+           old.settings.comment_highlight_words4 != new.settings.comment_highlight_words4;
+}
+
+file_specific_settings_changed :: (old: Config, new: Config) -> changed: bool {
+    return !arrays_are_equal(old.file_specific_settings, new.file_specific_settings);
+}
+
+keymap_changed :: (old: Config, new: Config) -> changed: bool {
+    return !arrays_are_equal(old.keymap.common,           new.keymap.common)           ||
+           !arrays_are_equal(old.keymap.editors,          new.keymap.editors)          ||
+           !arrays_are_equal(old.keymap.open_file_dialog, new.keymap.open_file_dialog) ||
+           !arrays_are_equal(old.keymap.search_dialog,    new.keymap.search_dialog)    ||
+           !arrays_are_equal(old.keymap.build,            new.keymap.build);
+}
+
+build_config_changed :: (old: Config, new: Config) -> changed: bool {
+    return old.build.defaults != new.build.defaults ||
+           !arrays_are_equal(old.build.commands, new.build.commands) ||
+           !arrays_are_equal(old.build.keymap,   new.build.keymap);
+}
+
+style_changed :: (old: Config, new: Config) -> changed: bool {
+    return old.style != new.style;
+}
+
+font_resources_changed :: (old: Config, new: Config) -> changed: bool {
+    return old.style.font                != new.style.font ||
+           old.style.font_ui             != new.style.font_ui ||
+           old.style.font_ui_bold        != new.style.font_ui_bold ||
+           old.style.font_ui_bold_italic != new.style.font_ui_bold_italic;
+}
+
+font_rendering_changed :: (old: Config, new: Config) -> changed: bool {
+    return old.style.font_size          != new.style.font_size ||
+           old.style.font_ui_size       != new.style.font_ui_size ||
+           old.style.font_anti_aliasing != new.style.font_anti_aliasing ||
+           old.style.font_hinting       != new.style.font_hinting;
+}
+
+
+linux_config_changed :: (old: Config, new: Config) -> changed: bool {
+    return old.linux != new.linux;
+}
+
+
+#scope_export
 
 maybe_defer_refresh_config_or_theme :: (path: string) {
-    if is_our_config_file(path) || is_current_theme(path) {
+    color_preview_invalidate_theme(path);
+    if is_our_config_file(path) || is_config_theme_dependency(path) {
         defer_action_refresh_config_or_theme(path);
     }
 }
 
 refresh_config :: (path: string) {
-    // Deep copy old workspace members and allow/ignore lists (they will be freed by the load config function otherwise)
-    old_workspace_members: [..] string;
-    old_workspace_members.allocator = temp;
-    for config.workspace.members array_add(*old_workspace_members, copy_temporary_string(it));
+    is_global_config  := platform_path_equals(path, global_config.path);
+    is_project_config := platform_path_equals(path, project_config.path);
 
-    old_respect_gitignore := config.settings.respect_gitignore;
-    old_include_list: [..] File_Pattern;
-    old_include_list.allocator = temp;
-    for config.workspace.include {
-        pat_copy := it;
-        pat_copy.pattern = copy_temporary_string(it.pattern);
-        array_add(*old_include_list, pat_copy);
-    }
-
-    old_allow_list: [..] File_Pattern;
-    old_allow_list.allocator = temp;
-    for config.workspace.allow {
-        pat_copy := it;
-        pat_copy.pattern = copy_temporary_string(it.pattern);
-        array_add(*old_allow_list, pat_copy);
-    }
-
-    old_ignore_list: [..] File_Pattern;
-    old_ignore_list.allocator = temp;
-    for config.workspace.ignore {
-        pat_copy := it;
-        pat_copy.pattern = copy_temporary_string(it.pattern);
-        array_add(*old_ignore_list, pat_copy);
-    }
-
-    old_file_associations: [..] File_Association;
-    old_file_associations.allocator = temp;
-    for config.workspace.file_associations array_add(*old_file_associations, .{ copy_temporary_string(it.wildcard), it.lang });
-
-    old_comment_highlight_words1 := copy_temporary_string(config.settings.comment_highlight_words1);
-    old_comment_highlight_words2 := copy_temporary_string(config.settings.comment_highlight_words2);
-    old_comment_highlight_words3 := copy_temporary_string(config.settings.comment_highlight_words3);
-    old_comment_highlight_words4 := copy_temporary_string(config.settings.comment_highlight_words4);
-
-    // Load new config
-    if platform_path_equals(path, global_config.path) {
-        success, changed, there_were_warnings := load_global_config();
-        if success && changed && !there_were_warnings {
-            clear_user_messages(.config);
-            add_success_message("Global config changes have been applied", dismiss_in_seconds = 3, tag = .config);
-        }
-        if project_config.loaded {
-            success, changed, there_were_warnings = load_project_config(project_config.path, force = true);
-            if success && changed && !there_were_warnings {
-                add_success_message("Config changes for project '%' have been applied", get_current_project_name(), dismiss_in_seconds = 3, tag = .config);
-            }
-        }
-    } else if platform_path_equals(path, project_config.path) {
-        success, changed, there_were_warnings := load_project_config(project_config.path);
-        if success && changed && !there_were_warnings {
-            clear_user_messages(.config);
-            add_success_message("Config changes for project '%' have been applied", get_current_project_name(), dismiss_in_seconds = 3, tag = .config);
-        }
-    } else {
-        log_error("Attempted to refresh config from file %, but it is not a global config or a current project config", path);
+    if !is_global_config && !is_project_config {
+        log_error("Attempted to refresh config from file '%', but it is not a global config or a current project config", path);
         return;
     }
 
-    // Detect changes in workspace members or allow_ignore_lists
-    members_changed := false;
-    if config.workspace.members.count != old_workspace_members.count {
-        members_changed = true;
-    } else {
-        // Even if the workspace members are reordered we still want to refresh workspace
-        for i : 0 .. config.workspace.members.count-1 {
-            if config.workspace.members[i] != old_workspace_members[i] {
-                members_changed = true;
-                break;
-            }
+    file_data, success_read := read_entire_file(path,, temp);
+    if !success_read {
+        error_msg := tprint("Attempted to refresh config from file '%', but couldn't read the file", path);
+        log_error(error_msg);
+        add_user_error(error_msg);
+        return;
+    }
+
+    current_config := ifx is_global_config then *global_config else *project_config;
+    config_type    := ifx is_global_config then "global" else "project";
+
+    if current_config.hash == calculate_hash(to_bytes(file_data)) {
+        log("[refresh_config] Previous % config has identical hash, skip refreshing: '%'", config_type, path);
+        return;
+    }
+
+    // Always clear messages even if the configs are technically unchanged.
+    // Suppose the user had a bad line which produced an error and then deleted it and saved,
+    // then the generated config hasn't changed but the error should still go away
+    clear_user_messages(.config);
+
+    loaded_config := load_config(path, file_data);
+    current_config.hash = loaded_config.hash;
+
+    if !loaded_config.loaded {
+        log_error("Attempted to refresh % config from file '%', but it has errors", config_type, path);
+        free_loaded_config(*loaded_config);
+        return;
+    }
+
+    if is_global_config {
+        changed := merge_and_apply_configs(*loaded_config, ifx project_config.loaded then *project_config else null);
+        if changed {
+            add_success_message("Global config changes have been applied", dismiss_in_seconds = 3, tag = .config);
         }
     }
-
-    allow_ignore_changed := old_respect_gitignore != config.settings.respect_gitignore;
-    for config.workspace.include {
-        if !array_find(old_include_list, it) { allow_ignore_changed = true; break; }
-    }
-    for old_include_list {
-        if !array_find(config.workspace.include, it) { allow_ignore_changed = true; break; }
-    }
-    for config.workspace.allow {
-        exists := array_find(old_allow_list, it);
-        if !exists { allow_ignore_changed = true; break; }
-    }
-    for old_allow_list {
-        exists := array_find(config.workspace.allow, it);
-        if !exists { allow_ignore_changed = true; break; }
-    }
-
-    for config.workspace.ignore {
-        exists := array_find(old_ignore_list, it);
-        if !exists { allow_ignore_changed = true; break; }
-    }
-    for old_ignore_list {
-        exists := array_find(config.workspace.ignore, it);
-        if !exists { allow_ignore_changed = true; break; }
-    }
-
-    if members_changed || allow_ignore_changed {
-        if unsaved_buffers_exist() {
-            clear_user_messages();
-            if members_changed      then add_user_warning("Workspace members have changed in the config.\nWorkspace will need to reload, however there are unsaved changes.", tag = .workspace);
-            if allow_ignore_changed then add_user_warning("Workspace ignore rules have changed in the config.\nWorkspace will need to reload, however there are unsaved changes.", tag = .workspace);
-        }
-        defer_action_reload_workspace(automatic = true);
-    }
-
-    // Detect changes in file associations
-    file_associations_changed := config.workspace.file_associations.count != old_file_associations.count;
-    if !file_associations_changed {
-        for 0 .. old_file_associations.count - 1 {
-            if config.workspace.file_associations[it] != old_file_associations[it] {
-                file_associations_changed = true;
-                break;
-            }
+    else if is_project_config {
+        changed := merge_and_apply_configs(*global_config, *loaded_config);
+        if changed {
+            add_success_message("Config changes for project '%' have been applied", get_current_project_name(), dismiss_in_seconds = 3, tag = .config);
         }
     }
-    if file_associations_changed {
-        // Reassign languages for all buffers in the workspace
-        for * buffer : open_buffers {
-            if !buffer.has_file continue;
-            lang := get_lang_from_path(buffer.file.full_path);
-            if lang != buffer.lang {
-                buffer.lang = lang;
-                recalculate_settings(buffer);
-                buffer.needs_tokenizing = true;
-            }
-        }
-        add_success_message("File associations have been refreshed", dismiss_in_seconds = 3);
-    }
-
-    if old_comment_highlight_words1 != config.settings.comment_highlight_words1 ||
-       old_comment_highlight_words2 != config.settings.comment_highlight_words2 ||
-       old_comment_highlight_words3 != config.settings.comment_highlight_words3 ||
-       old_comment_highlight_words4 != config.settings.comment_highlight_words4
-    {
-        for * buffer : open_buffers {
-            buffer.needs_tokenizing = true;
-        }
-    }
-
-    // If indentation rules changed, refresh them for all open editors
-    for editor : open_editors {
-        buffer := *open_buffers[editor.buffer_id];
-
-        maybe_detect_and_set_indentation(buffer);
-    }
-
-    commands_refresh_after_config_change();
-
-    dont_ignore_next_window_resize = true;
 }
 
+// If more than 2 themes are in use (e.g. one in global config, one in project config),
+// this will reload them both.
 refresh_current_theme :: () {
-    if global_config.loaded  then load_global_config(force = true);
-    if project_config.loaded then load_project_config(project_config.path, force = true);
+    clear_user_messages(.config);
+
+    loaded_global := load_config(global_config.path);
+    if !loaded_global.loaded {
+        free_loaded_config(*loaded_global);
+        return;
+    }
+
+    loaded_project: Loaded_Config;
+    loaded_project_ptr: *Loaded_Config = null;
+
+    if project_config.loaded {
+        loaded_project = load_config(project_config.path);
+        if !loaded_project.loaded {
+            free_loaded_config(*loaded_project);
+            free_loaded_config(*loaded_global);
+            return;
+        }
+
+        loaded_project_ptr = *loaded_project;
+    }
+
+    merge_and_apply_configs(*loaded_global, loaded_project_ptr);
 }
+
 
 is_our_config_file :: (path: string) -> bool {
     return path != "" && (is_current_global_config(path) || is_current_project_config(path));
@@ -255,7 +601,14 @@ is_current_project_config :: inline (path: string) -> bool {
 }
 
 is_current_theme :: (path: string) -> bool {
-    return config.style.theme && platform_path_equals(path, tprint("%/%.focus-theme", themes_dir, config.style.theme));
+    return context.config.style.theme && platform_path_equals(path, tprint("%/%.focus-theme", themes_dir, context.config.style.theme));
+}
+
+is_config_theme_dependency :: (path: string) -> bool {
+    // Should we reload config if this file changes
+    if global_config.loaded  && global_config.theme_path  && platform_path_equals(path, global_config.theme_path)  return true;
+    if project_config.loaded && project_config.theme_path && platform_path_equals(path, project_config.theme_path) return true;
+    return false;
 }
 
 close_project :: () {
@@ -267,100 +620,10 @@ close_project :: () {
     defer_action_close_project();
 }
 
-find_font_by_name :: (name: string) -> path: string, error_msg: string /* temp */ {
-    if name == "default" return "default", "";
 
-    has_extension := ends_with_nocase(name, ".ttf") || ends_with_nocase(name, ".otf");
-
-    try_path :: (font_path: string) #expand {
-        if file_exists(font_path) `return font_path, "";
-        array_add(*tried_paths, font_path);
-    }
-
-    tried_paths: [..] string;
-    tried_paths.allocator = temp;
-
-    try_path(name);
-
-    try_path(tprint("%/%", data_dir, name));
-    if !has_extension {
-        try_path(tprint("%/%.ttf", data_dir, name));
-        try_path(tprint("%/%.otf", data_dir, name));
-    }
-
-    // Try to look it up in system fonts
-    fonts_dir := platform_get_fonts_dir();
-
-    try_path(tprint("%/%", fonts_dir, name));
-    if !has_extension {
-        try_path(tprint("%/%.ttf", fonts_dir, name));
-        try_path(tprint("%/%.otf", fonts_dir, name));
-    }
-
-    if ! #compile_time {
-        found, path := platform_find_font_by_name(name);
-        if found then return path, "";
-    }
-
-    error_msg := tprint("Couldn't find font '%'.\n\nTried the following locations:\n - %\n\nPlease note that you can specify a full path to the desired font file.", name, join(..tried_paths, "\n - ",, allocator = temp));
-    return "", error_msg;
-}
-
-reset_color_map_to_default :: () {
-    COLOR_MAP = DEFAULT_COLOR_MAP;
-}
-
-apply_style :: (parsed: Parsed_Config) {
-    // Fonts
-    if parsed.font {
-        loaded_font, success := load_font_by_name(parsed.font, .main);
-        if success {
-            loaded_fonts.main = loaded_font;
-        } else {
-            add_user_error("Couldn't load font %", parsed.font);
-        }
-    }
-    if parsed.font_ui {
-        loaded_font, success := load_font_by_name(parsed.font_ui, .ui);
-        if success {
-            loaded_fonts.ui = loaded_font;
-        } else {
-            add_user_error("Couldn't load font %", parsed.font_ui);
-        }
-    }
-    if parsed.font_ui_bold {
-        loaded_font, success := load_font_by_name(parsed.font_ui_bold, .ui_bold);
-        if success {
-            loaded_fonts.ui_bold = loaded_font;
-        } else {
-            add_user_error("Couldn't load font %", parsed.font_ui_bold);
-        }
-    }
-    if parsed.font_ui_bold_italic {
-        loaded_font, success := load_font_by_name(parsed.font_ui_bold_italic, .ui_bold_italic);
-        if success {
-            loaded_fonts.ui_bold_italic = loaded_font;
-        } else {
-            add_user_error("Couldn't load font %", parsed.font_ui_bold_italic);
-        }
-    }
-    if parsed.font_size > 0 {
-        font_main_size = parsed.font_size;
-        default_font_main_size = font_main_size;
-    }
-    if parsed.font_ui_size > 0 {
-        font_ui_size = parsed.font_ui_size;
-        default_font_ui_size = font_ui_size;
-    }
-
-    apply_parsed_colors(parsed.colors);
-
+apply_colors :: (style: Style) {
+    COLOR_MAP = style.colors;
     platform_set_border_color();
-}
-
-apply_parsed_colors :: (colors: [] Parsed_Color) {
-    for colors  COLOR_MAP[it.color_id] = it.color;
-    // TODO: @colorref - resolve references
 }
 
 get_current_project_name :: () -> string {
@@ -383,119 +646,113 @@ get_current_project_dir :: () -> string {
     return trim_right(path_strip_filename(project_config.path), "/");
 }
 
+replace_loaded_config :: (dst: *Loaded_Config, src: *Loaded_Config) {
+    if dst == src return;
 
-#scope_file
-
-load_config :: (path: string, existing: *Loaded_Config, force := false) -> Loaded_Config, changed := true {
-    assert(workspace_scan_complete);  // we never want to load config while we're scanning the workspace
-
-    loaded_config: Loaded_Config;
-    loaded_config.memory_pool = New(Flat_Pool);
-
-    allocator := Allocator.{ proc = flat_pool_allocator_proc, data = loaded_config.memory_pool };
-    push_allocator(allocator);
-
-    file_path := path;
-
-    file_data, success_read := read_entire_file(file_path);
-    if !success_read {
-        error_msg := tprint("Couldn't read the config file '%'", file_path);
-        log_error(error_msg);
-        add_user_error(error_msg);
-        return loaded_config;
+    // A failed config must not replace the previously valid one
+    if src && !src.loaded {
+        free_loaded_config(src);
+        return;
     }
 
-    // Convert to absolute path if we can
-    file_path = copy_string(path);
-    abs_path, ok := get_absolute_path(path,, temp);
-    if ok then file_path = copy_string(abs_path);
-    path_overwrite_separators(file_path, #char "/");
-    loaded_config.path = file_path;
+    free_loaded_config(dst);
 
-    loaded_config.hash = calculate_hash(to_bytes(file_data));
-    if loaded_config.hash == existing.hash && !force return loaded_config, false;  // unchanged so no need to parse
-
-    // Attempt a migration
-    migrated, new_file_data := maybe_migrate_config(file_path, file_data);
-    if migrated {
-        // Try parsing after migration to verify it's OK
-        result := parse_config(file_path, file_path, new_file_data);
-        if !result.success {
-            add_user_error("We attempted to migrate config file '%' to version [%],\nbut it doesn't parse after migration. Please migrate manually using the default config as a reference.", file_path, CURRENT_CONFIG_VERSION);
-            return loaded_config;
-        }
-
-        // All good
-        write_entire_file(tprint("%.bak", file_path), file_data);
-        file_data = new_file_data;
-
-        // Replace the old config's file
-        loaded_config.hash = calculate_hash(to_bytes(new_file_data));
-        success := write_entire_file(file_path, new_file_data);
-        if success {
-            add_success_message("Config file '%' has been migrated to version [%]", file_path, CURRENT_CONFIG_VERSION);
-        } else {
-            add_user_error("We migrated config file '%' to version [%],\nbut could't save the file. Is it writable?", file_path, CURRENT_CONFIG_VERSION);
-        }
+    if src {
+        dst.* = src.*;
+        src.* = .{};
     }
-
-    parse_result := parse_config(file_path, file_path, file_data);
-    if !parse_result.success {
-        if !parse_result.error_msg assert(false, "No error message on a config error. This is a bug.");
-        add_user_error(parse_result.error_msg, tag = .config);
-        return loaded_config;
-    }
-    if parse_result.warnings {
-        add_success_message(tprint("Config file % loaded with warnings", file_path), dismiss_in_seconds = 30, tag = .config);
-        for parse_result.warnings add_user_warning(it, dismiss_in_seconds = 30, tag = .config);
-        loaded_config.there_were_warnings = true;
-    }
-
-    loaded_config.loaded = true;
-    loaded_config.parsed_config = parse_result.config;
-
-    return loaded_config;
 }
 
 free_loaded_config :: (using loaded_config: *Loaded_Config) {
-    path = "";
-    parsed_config = Parsed_Config.{};
+    if loaded_config == null return;
+
     if memory_pool {
-        reset(memory_pool);
+        fini(memory_pool);
         free(memory_pool);
         memory_pool = null;
     }
+
+    loaded_config.* = .{};
 }
 
-#scope_export
+free_config :: (config: *Config) {
+    if config.memory_pool == null return;
+
+    fini(config.memory_pool);
+    free(config.memory_pool);
+    config.* = .{};
+}
+
+merge_style :: (dst: *Style, parsed: Parsed_Config) {
+    if parsed.theme {
+        dst.theme  = copy_string(parsed.theme);
+    }
+    for parsed.colors  dst.colors[it.color_id] = it.color;
+
+    if parsed.font                      then dst.font                 = copy_string(parsed.font);
+    if parsed.font_ui                   then dst.font_ui              = copy_string(parsed.font_ui);
+    if parsed.font_ui_bold              then dst.font_ui_bold         = copy_string(parsed.font_ui_bold);
+    if parsed.font_ui_bold_italic       then dst.font_ui_bold_italic  = copy_string(parsed.font_ui_bold_italic);
+
+    if parsed.font_size    > 0          then dst.font_size            = parsed.font_size;
+    if parsed.font_ui_size > 0          then dst.font_ui_size         = parsed.font_ui_size;
+
+    if parsed.font_anti_aliasing.is_set then dst.font_anti_aliasing   = parsed.font_anti_aliasing.value;
+    if parsed.font_hinting.is_set       then dst.font_hinting         = parsed.font_hinting.value;
+}
+
+
+#scope_file
 
 merge_configs :: (dst: *Config, parsed: Parsed_Config) {
+    if !dst.memory_pool then dst.memory_pool = New(Flat_Pool);
+
+    // Do a deep copy of everything so that the destination config owns its own data
+    push_allocator(allocator_of(dst.memory_pool));
+
     // Completely replace the workspace subsections if present
-    if parsed.members           then dst.workspace.members = parsed.members;
-    if parsed.has_include       then dst.workspace.include = parsed.include;
-    if parsed.has_ignore        then dst.workspace.ignore  = parsed.ignore;
-    if parsed.has_allow         then dst.workspace.allow   = parsed.allow;
-    if parsed.file_associations then dst.workspace.file_associations = parsed.file_associations;
+    if parsed.members           then dst.workspace.members           = deep_copy(parsed.members);
+    if parsed.has_include       then dst.workspace.include           = deep_copy(parsed.include);
+    if parsed.has_ignore        then dst.workspace.ignore            = deep_copy(parsed.ignore);
+    if parsed.has_allow         then dst.workspace.allow             = deep_copy(parsed.allow);
+    if parsed.file_associations then dst.workspace.file_associations = deep_copy(parsed.file_associations);
 
     // Build config completely overrides the previous config if present
-    if parsed.build.commands then dst.build = parsed.build;
+    if parsed.build.commands    then dst.build = deep_copy(parsed.build);
 
     // Keymap
-    merge_keymaps :: (dst_keymap: *[] Key_Mapping, src_keymap: *[..] Key_Mapping) #expand {
-        if !src_keymap return;
-        array_add(src_keymap, ..dst_keymap.*);
-        dst_keymap.* = src_keymap.*;
+    merge_keymaps :: (dst_keymap: *[] Key_Mapping, src_keymap: [] Key_Mapping) {
+        if !src_keymap.count return;
+
+        merged: [..] Key_Mapping;
+
+        for src_keymap {
+            mapping := it;
+            mapping.key_sequence = array_copy(it.key_sequence);
+            array_add(*merged, mapping);
+        }
+        for dst_keymap.* {
+            mapping := it;
+            mapping.key_sequence = array_copy(it.key_sequence);
+            array_add(*merged, mapping);
+        }
+        dst_keymap.* = merged;
     }
-    merge_keymaps(*dst.keymap.common,           *parsed.keymap_common);
-    merge_keymaps(*dst.keymap.editors,          *parsed.keymap_editors);
-    merge_keymaps(*dst.keymap.open_file_dialog, *parsed.keymap_open_file_dialog);
-    merge_keymaps(*dst.keymap.search_dialog,    *parsed.keymap_search_dialog);
+
+    merge_keymaps(*dst.keymap.common,           parsed.keymap_common);
+    merge_keymaps(*dst.keymap.editors,          parsed.keymap_editors);
+    merge_keymaps(*dst.keymap.open_file_dialog, parsed.keymap_open_file_dialog);
+    merge_keymaps(*dst.keymap.search_dialog,    parsed.keymap_search_dialog);
 
     // Settings
     #insert -> string {
         b: String_Builder;
         for setting : type_info(Settings).members {
-            print_to_builder(*b, "if array_find(parsed.set_settings, \"%1\") { dst.settings.%1 = parsed.settings.%1; }\n", setting.name);
+            if setting.type.type == .STRING {
+                print_to_builder(*b, "if array_find(parsed.set_settings, \"%1\") { dst.settings.%1 = copy_string(parsed.settings.%1); }\n", setting.name);
+            } else {
+                print_to_builder(*b, "if array_find(parsed.set_settings, \"%1\") { dst.settings.%1 = parsed.settings.%1; }\n", setting.name);
+            }
         }
         return builder_to_string(*b);
     }
@@ -503,104 +760,27 @@ merge_configs :: (dst: *Config, parsed: Parsed_Config) {
     // Merge file-specific settings
     // NOTE: if you have file-specific settings in the global config, they will take priority over any
     //       non-file-specific settings added in the project config
-    old_file_specific_settings_count := dst.file_specific_settings.count;
-    array_resize(*dst.file_specific_settings, dst.file_specific_settings.count + parsed.file_specific_settings.count);
-    for i : 0 .. parsed.file_specific_settings.count-1 {
-        dst_setting := *dst.file_specific_settings[old_file_specific_settings_count + i];
-        src_setting := *parsed.file_specific_settings[i];
-        dst_setting.overrides = src_setting.overrides;
-        dst_setting.match_rules.langs     = array_copy(src_setting.match_rules.langs);
-        dst_setting.match_rules.wildcards = array_copy(src_setting.match_rules.wildcards);
-        for * dst_setting.match_rules.wildcards  it.* = copy_string(it.*);  // @leak
+    {
+        old_count := dst.file_specific_settings.count;
+        array_resize(*dst.file_specific_settings, old_count + parsed.file_specific_settings.count);
+        for setting, i : parsed.file_specific_settings {
+            dst.file_specific_settings[old_count + i] = deep_copy(setting);
+        }
     }
 
     // Style
-    if parsed.theme then dst.style.theme = copy_string(parsed.theme); /* @leak */  // TODO: rework how themes and styles are applied
-    if parsed.font_anti_aliasing.is_set then dst.style.font_anti_aliasing = parsed.font_anti_aliasing.value;
-    if parsed.font_hinting.is_set       then dst.style.font_hinting       = parsed.font_hinting.value;
-    apply_style(parsed);
+    merge_style(*dst.style, parsed);
 
     // Platform config
-    dst.linux = parsed.linux;
+    dst.linux = deep_copy(parsed.linux);
 }
 
-#scope_file
-
-apply_config :: () {
-    // A live configuration reload starts each pane in a predictable mode.
-    if !config.settings.vim_mode {
-        for * open_editors { it.vim = .{}; }
-    }
-
-    clamp_and_warn :: (setting: *$T, min: T, max: T, message: string = "") {
-        old := setting.*;
-        clamped := clamp(old, min, max);
-        if clamped != old {
-            if message then add_user_warning(message, clamped);
-            setting.* = clamped;
-        }
-    }
-
-    clamp_and_warn(*config.settings.tab_size, 1, 100, "Tab size clamped to %");
-
-    if old_tab_size != config.settings.tab_size {
-        // Refresh all editors which have line wrap on
-        for * editor : open_editors {
-            buffer := *open_buffers[editor.buffer_id];
-            if line_wrap_is_active(editor) then rescan_for_wrapped_lines(editor, buffer);
-        }
-    }
-    old_tab_size = config.settings.tab_size;
-
-    clamp_and_warn(*config.settings.line_height_scale_percent,  50,  1000,        "Line height scale clamped to % percent");
-    clamp_and_warn(*config.settings.build_panel_height_percent, 10,  100,         "Build panel height clamped to % percent");
-    clamp_and_warn(*config.settings.build_panel_width_percent,  10,  100,         "Build panel width clamped to % percent");
-
-    Clamp(*config.settings.scrollbar_width_scale,     0.0, 10.0);
-    Clamp(*config.settings.scrollbar_min_opacity,     0.0,  1.0);
-    Clamp(*config.settings.scrollbar_max_opacity,     config.settings.scrollbar_min_opacity,  1.0);
-
-    Clamp(*config.settings.scrollbar_fade_in_sensitivity,       0.0, 100.0);
-    Clamp(*config.settings.scrollbar_fade_out_delay_seconds,    0.0, 1000.0);
-
-    Clamp(*config.settings.cursor_position_after_jump,  0.0,  1.0);
-
-    if config.settings.window_width  != -1    clamp_and_warn(*config.settings.window_width,  100, 10000, "Window width clamped to %");
-    if config.settings.window_height != -1    clamp_and_warn(*config.settings.window_height, 100, 3000,  "Window height clamped to %");
-    if config.settings.window_x      != -1000 clamp_and_warn(*config.settings.window_x,     -500, 10000, "Window X clamped to %");
-    if config.settings.window_y      != -1000 clamp_and_warn(*config.settings.window_y,     -500, 3000,  "Window Y clamped to %");
-
-    build_panel_width  = config.settings.build_panel_width_percent  / 100.0;
-    build_panel_height = config.settings.build_panel_height_percent / 100.0;
-    build_panel_height_anim.target = build_panel_height;
-    build_panel_set_line_wrap(config.settings.build_panel_line_wrap_always_on);
-
-    process_comment_highlight_words();
-
-    if !config.settings.enable_temporary_editors then make_all_editors_permanent();
-
-    // NOTE: this is potentially expensive, and apply_config as it's currently set up could be called 3 times
-    for * open_buffers  recalculate_settings(it);
-
-    // Must do after the validation
-    init_fonts_and_dependent_things();
-
-    platform_apply_config();
-
-    array_reset_keeping_memory(*active_hold_actions);  // NOTE: this doesn't actually stop the actions, it's just here so that we don't
-                                                       //       keep pointers to old keymaps when the config is reloaded
-}
-
-
-old_tab_size := 0;  // used to detect when tab size is changed in the config
-
-
-process_comment_highlight_words :: () {
+build_comment_words_automaton :: (new_config: *Config) {
     highlight_words_settings := string.[
-        config.settings.comment_highlight_words1,
-        config.settings.comment_highlight_words2,
-        config.settings.comment_highlight_words3,
-        config.settings.comment_highlight_words4,
+        new_config.settings.comment_highlight_words1,
+        new_config.settings.comment_highlight_words2,
+        new_config.settings.comment_highlight_words3,
+        new_config.settings.comment_highlight_words4,
     ];
     token_types := Token_Type.[
         .comment_highlight1,
@@ -621,51 +801,19 @@ process_comment_highlight_words :: () {
         }
     }
 
-    free(*config.comment_words_automaton);
-    config.comment_words_automaton = build_aho_corasick_automaton(words);
+    new_config.comment_words_automaton = build_aho_corasick_automaton(words);
 }
 
-load_font_by_name :: (name: string, kind: enum { main; ui; ui_bold; ui_bold_italic; }) -> Loaded_Font, success: bool {
-    if name == "default" {
-        if #complete kind == {
-            case .main;             return FONT_MAIN,           true;
-            case .ui;               return FONT_UI,             true;
-            case .ui_bold;          return FONT_UI_BOLD,        true;
-            case .ui_bold_italic;   return FONT_UI_BOLD_ITALIC, true;
-        }
-    }
-
-    push_allocator(focus_allocator);  // we sometimes call this from within a temp allocator, but we will always want to persist fonts
-
-    font_path := find_font_by_name(name);
-    if font_path {
-        found, cached_font := table_find(*font_cache, font_path);
-        if found return cached_font, true;
-
-        font_data, success := read_entire_file(font_path);
-        if success {
-            loaded_font := Loaded_Font.{ copy_string(name), font_data };
-            table_set(*font_cache, copy_string(font_path), loaded_font);
-            return loaded_font, true;
-        }
-    }
-
-    return .{}, false;
-}
-
-font_cache: Table(string, Loaded_Font);  // path -> loaded font
 
 #scope_export
-
-// Currently active config
-config: Config;
 
 // Info about currently loaded configs, useful when reloading etc.
 global_config:  Loaded_Config;
 project_config: Loaded_Config;
 
-
 Config :: struct {
+    memory_pool: *Flat_Pool;
+
     workspace: Workspace;
     keymap:    Keymap;
 
@@ -676,24 +824,48 @@ Config :: struct {
     build:     Build_Config;
     linux:     Linux_Config;
 
+    project_path: string;
+
     comment_words_automaton: Aho_Corasick_Automaton;
 }
 
 Style :: struct {
     theme: string;
+
+    colors: [COLOR_MAP_SIZE] Vector4;
+
+    font                := "default";
+    font_ui             := "default";
+    font_ui_bold        := "default";
+    font_ui_bold_italic := "default";
+
+    font_size:      int = DEFAULT_FONT_MAIN_SIZE;
+    font_ui_size:   int = DEFAULT_FONT_UI_SIZE;
+
     font_anti_aliasing: Font_Anti_Aliasing = .lcd;
     font_hinting := true;
 }
 
-Loaded_Font :: struct {
-    name: string;
-    data: string;
+operator== :: (a: Style, b: Style) -> bool {
+    #insert -> string {
+        builder: String_Builder;
+        for type_info(Style).members {
+            if it.type.type == .ARRAY {
+                print_to_builder(*builder, "if !arrays_are_equal(a.%1, b.%1)  return false;\n", it.name);
+            } else {
+                print_to_builder(*builder, "if a.%1 != b.%1  return false;\n", it.name);
+            }
+        }
+        return builder_to_string(*builder);
+    }
+    return true;
 }
+
 
 Loaded_Config :: struct {
     loaded := false;
-    there_were_warnings := false;
     path: string;
+    theme_path: string;
     hash: u64;
     parsed_config: Parsed_Config;
     memory_pool: *Flat_Pool;  // must be valid for the lifetime of the config
@@ -703,6 +875,17 @@ Linux_Config :: struct {
     scaling_factor: float = 0.0;
     explorer_command: string;
     explorer_reveal_command: string;
+}
+
+operator== :: (a: Linux_Config, b: Linux_Config) -> bool {
+    #insert -> string {
+        builder: String_Builder;
+        for type_info(Linux_Config).members {
+            print_to_builder(*builder, "if a.%1 != b.%1  return false;\n", it.name);
+        }
+        return builder_to_string(*builder);
+    }
+    return true;
 }
 
 Workspace :: struct {
@@ -810,6 +993,7 @@ Settings :: struct {
     prefer_system_file_dialogs                              := false;   @v1
     persist_local_search_results                            := false;   @v2
     search_is_case_sensitive_when_uppercase_present         := false;   @v6
+    search_max_results                                      := 4000;    @v34
     load_most_recent_project_on_start                       := false;   @v5
     build_panel_width_percent                               := 50;      @v2
     build_panel_height_percent                              := 50;      @v2
@@ -838,7 +1022,7 @@ Settings :: struct {
     closing_last_editor_in_pane_should_close_pane           := true;    @v23
     closing_last_editor_should_exit_program                 := false;   @v23
     show_pane_numbers                                       := false;   @v23
-    show_tab_characters_in_selection                       := true;    @v24
+    show_tab_characters_in_selection                        := true;    @v24
     auto_indent_closing_brackets                            := true;    @v31
     terminal_command                                        := "";      @v33
 
@@ -873,6 +1057,26 @@ Settings :: struct {
     line_endings                                            := Line_Endings.lf;                                     @v25 @overridable
 }
 
+operator== :: (a: Settings, b: Settings) -> bool {
+    #insert -> string {
+        builder: String_Builder;
+        for type_info(Settings).members {
+            print_to_builder(*builder, "if a.%1 != b.%1  return false;\n", it.name);
+        }
+        return builder_to_string(*builder);
+    }
+    return true;
+}
+
+// Ideally we wouldn't have to do that, but Basic.array_add_if_unique is bugged right now
+array_add_if_unique :: (array: *[..] Settings, item: Settings) -> added: bool, index: int {
+    for array.* {
+        if item == it  return false, it_index;
+    }
+    array_add(array, item);
+    return true, array.count-1;
+}
+
 // Generate a struct for the settings that can be overridden
 #insert -> string {
     b: String_Builder;
@@ -896,6 +1100,17 @@ Settings :: struct {
 
     append(*b, "}\n");
     return builder_to_string(*b);
+}
+
+operator== :: (a: Settings_Overrides, b: Settings_Overrides) -> bool {
+    #insert -> string {
+        builder: String_Builder;
+        for override : type_info(Settings_Overrides).members {
+            print_to_builder(*builder, "if a.%1 != b.%1  return false;\n", override.name);
+        }
+        return builder_to_string(*builder);
+    }
+    return true;
 }
 
 is_overridable_setting :: (name: string) -> bool {
@@ -934,47 +1149,92 @@ File_Specific_Settings :: struct {
     }
 }
 
-buffer_matches_file_specific_rules :: (buffer: Buffer, match_rules: File_Specific_Settings.Match_Rules) -> bool {
-    if array_find(match_rules.langs, buffer.lang) return true;
-    if buffer.has_file {
-        for match_rules.wildcards  {
-            if path_wildcard_match(buffer.file.name, it) || path_wildcard_match(buffer.file.full_path, it)  return true;
+operator== :: (a: File_Specific_Settings.Match_Rules, b: File_Specific_Settings.Match_Rules) -> bool {
+    return arrays_are_equal(a.langs, b.langs) && arrays_are_equal(a.wildcards, b.wildcards);
+}
+
+operator== :: (a: File_Specific_Settings, b: File_Specific_Settings) -> bool {
+    return a.match_rules == b.match_rules && a.overrides == b.overrides;
+}
+
+// We lazily populate the buffer settings cache for each thread.
+// Based on our settings usage patterns it should be okay. Trying to do all this work
+// upfront and share between threads would result in more complexity.
+Buffer_Settings_Cache :: struct {
+    table: Table(Buffer_Id, Entry);
+    memory_pool: Flat_Pool;
+
+    Entry :: struct {
+        settings: *Settings;
+        revision: u64;
+    }
+}
+
+// NOTE: pointers returned by this function will live until this thread's settings cache is cleared or destroyed.
+// Do not store them anywhere.
+get_settings :: (buffer: Buffer) -> *Settings {
+    original := get_buffer(buffer.id);  // use the original buffer's mutex and metadata, not the copy
+    lock(*original.metadata_lock);
+    defer unlock(*original.metadata_lock);
+
+    found, entry := table_find(*context.buffer_settings_cache.table, buffer.id);
+    if !found || entry.revision != original.settings_revision {
+        // Update the cache
+        entry = Buffer_Settings_Cache.Entry.{ settings = null, revision = original.settings_revision };
+        resolved_settings, has_file_specific_settings := resolve_settings(context.config, original);
+        if has_file_specific_settings {
+            entry.settings = New(Settings,, allocator_of(*context.buffer_settings_cache.memory_pool));
+            entry.settings.* = resolved_settings;
+        } else {
+            entry.settings = *context.config.settings;
         }
+        table_set(*context.buffer_settings_cache.table, buffer.id, entry,, allocator_of(*context.buffer_settings_cache.memory_pool));
+    }
+    return entry.settings;
+}
+
+buffer_settings_cache_clear :: () {
+    table_reset(*context.buffer_settings_cache.table);
+    reset(*context.buffer_settings_cache.memory_pool);
+}
+
+buffer_settings_cache_destroy :: () {
+    fini(*context.buffer_settings_cache.memory_pool);
+    context.buffer_settings_cache = .{};
+}
+
+set_buffer_language :: (buffer: *Buffer, lang: Buffer.Lang) {
+    lock(*buffer.metadata_lock);
+    if buffer.lang != lang {
+        buffer.lang = lang;
+        buffer.needs_tokenizing = true;
+        buffer.settings_revision += 1;
+    }
+    unlock(*buffer.metadata_lock);
+}
+
+resolve_settings :: (config: Config, buffer: *Buffer) -> Settings, has_file_specific_settings: bool {
+    result := config.settings;
+    has_file_specific_settings := false;
+
+    for * config.file_specific_settings {
+        if !buffer_matches_file_specific_rules(buffer, it.match_rules) continue;
+        _override_settings(*result, it.overrides);
+        has_file_specific_settings = true;
+    }
+
+    return result, has_file_specific_settings;
+}
+
+buffer_matches_file_specific_rules :: (buffer: *Buffer, match_rules: File_Specific_Settings.Match_Rules) -> bool {
+    if array_find(match_rules.langs, buffer.lang) return true;
+    if !buffer.has_file return false;
+
+    for match_rules.wildcards {
+        if path_wildcard_match(buffer.file.name, it) || path_wildcard_match(buffer.file.full_path, it) return true;
     }
     return false;
 }
-
-get_settings :: inline (buffer: Buffer) -> *Settings {
-    lock(*buffer.content_lock);
-    defer unlock(*buffer.content_lock);
-
-    if buffer.settings != null return buffer.settings;
-    return *config.settings;
-}
-
-recalculate_settings :: (buffer: *Buffer) {
-    has_file_specific_settings := false;
-    aggregate_settings := config.settings;
-    for * config.file_specific_settings {
-        if buffer_matches_file_specific_rules(buffer, it.match_rules) {
-            _override_settings(*aggregate_settings, it.overrides);
-            has_file_specific_settings = true;
-        }
-    }
-
-    lock(*buffer.content_lock);
-    {
-        if has_file_specific_settings {
-            if buffer.settings == null then buffer.settings = New(Settings, false,, focus_allocator);
-            buffer.settings.* = aggregate_settings;
-        } else if buffer.settings != null {
-            free(buffer.settings,, focus_allocator);
-            buffer.settings = null;
-        }
-    }
-    unlock(*buffer.content_lock);
-}
-
 
 #scope_file
 
@@ -1021,7 +1281,7 @@ Build_Config :: struct {
 }
 
 Build_Command :: struct {
-    name:                   string;  @dontparse
+    name:                               string;  @dontparse
 
     build_command:                      string;
     build_working_dir:                  string;
@@ -1040,7 +1300,17 @@ Build_Command :: struct {
     timeout_in_seconds:                 int = -1;
 }
 
-#scope_file
+operator== :: (a: Build_Command, b: Build_Command) -> bool {
+    #insert -> string {
+        builder: String_Builder;
+        for type_info(Build_Command).members {
+            print_to_builder(*builder, "if a.%1 != b.%1  return false;\n", it.name);
+        }
+        return builder_to_string(*builder);
+    }
+    return true;
+}
+
 
 #if OS == .MACOS {
     DEFAULT_CONFIG_NAME :: "default_macos.focus-config";
@@ -1048,9 +1318,6 @@ Build_Command :: struct {
     DEFAULT_CONFIG_NAME :: "default.focus-config";
 }
 EXAMPLE_PROJECT_CONFIG_NAME :: "example-project.focus-config";
-
-
-#scope_export
 
 #if !NO_OUTPUT_BUILD {
     read_default_config_data :: (name: string) -> string {
@@ -1066,10 +1333,12 @@ EXAMPLE_PROJECT_CONFIG_NAME :: "example-project.focus-config";
     DEFAULT_CONFIG :: #run,stallable -> Config {
         result := parse_config("Default Config", DEFAULT_CONFIG_NAME, DEFAULT_CONFIG_FILE_DATA);
         assert(result.success, "Couldn't parse the default config file '%'. Error: %", DEFAULT_CONFIG_NAME, result.error_msg);
+        assert(!result.config.theme, "The default config must define its colors directly, not select a theme.");
         check_added_keybinds(result.config);
         default_config: Config;
         merge_configs(*default_config, result.config);
-        DEFAULT_COLOR_MAP = COLOR_MAP;  // remember the default color map
+        // The compile-time allocator is not part of the embedded config data.
+        default_config.memory_pool = null;
         return default_config;
     };
 

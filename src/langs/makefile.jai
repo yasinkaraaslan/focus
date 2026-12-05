@@ -1,4 +1,4 @@
-tokenize_makefile :: (using buffer: *Buffer, start_offset := -1, count := -1) -> [] Buffer_Region {
+tokenize_makefile :: (using buffer: *Buffer_Data, start_offset := -1, count := -1) -> [] Buffer_Region {
     start:  s64 = 0;
     length: s64 = bytes.count;
     if start_offset >= 0 {
@@ -39,7 +39,7 @@ Make_Continuation :: enum u8 {
 }
 
 Make_Tokenizer :: struct {
-    buffer: *Buffer;
+    buffer: *Buffer_Data;
     base:   *u8;
     limit:  *u8;
 

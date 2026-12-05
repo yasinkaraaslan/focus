@@ -62,7 +62,7 @@ vim_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Event) -> ha
         return false;
     }
 
-    if !config.settings.vim_mode || editor.search_bar.active return false;
+    if !context.config.settings.vim_mode || editor.search_bar.active return false;
 
     if event.type == .TEXT_INPUT && editor.vim.mode != .Insert {
         if vim_takes_literal_char(editor.vim.prefix) then vim_handle_char(editor, buffer, event.utf32);
@@ -172,7 +172,7 @@ vim_enter_normal :: (editor: *Editor, buffer: *Buffer) {
 }
 
 vim_reset_to_normal :: (editor: *Editor, buffer: *Buffer, preserve_cursor := false) {
-    if !config.settings.vim_mode return;
+    if !context.config.settings.vim_mode return;
 
     if editor.vim.mode == .Insert {
         vim_finish_insert_mode(editor, buffer, step_back = !preserve_cursor);
@@ -197,7 +197,7 @@ vim_reset_to_normal :: (editor: *Editor, buffer: *Buffer, preserve_cursor := fal
 }
 
 vim_sync_selection :: (editor: *Editor, buffer: Buffer) {
-    if !config.settings.vim_mode || editor.vim.mode == .Insert return;
+    if !context.config.settings.vim_mode || editor.vim.mode == .Insert return;
 
     vim_clear_command(editor);
     editor.vim.visual_line = false;
@@ -717,6 +717,7 @@ vim_handle_control :: (editor: *Editor, buffer: *Buffer, key: Input.Key_Code) ->
 
     top, bottom := vim_visible_lines(editor, buffer);
     height := bottom - top + 1;
+    line_height := get_line_height();
     // Use the pane height even when the file is shorter than the viewport.
     if editor.text_height > 0 then height = max(cast(s32) 1, editor.text_height / max(cast(s32) 1, cast(s32) line_height));
 
@@ -1326,7 +1327,7 @@ vim_sentence_motion :: (buffer: Buffer, pos: s32, backward: bool) -> s32 {
 
 vim_visible_lines :: (editor: *Editor, buffer: Buffer) -> s32, s32 {
     height := max(cast(s32) 1, editor.text_height);
-    step := max(cast(s32) 1, cast(s32) line_height);
+    step := max(cast(s32) 1, cast(s32) get_line_height());
     top := clamp((editor.viewport.top + step - 1) / step, 0, get_max_line_num(editor, buffer));
     bottom := clamp((editor.viewport.top + height) / step - 1, top, get_max_line_num(editor, buffer));
     return top, bottom;
@@ -2246,12 +2247,7 @@ vim_prepare_insert :: (editor: *Editor, buffer: *Buffer, where: Vim_Insert_Posit
 }
 
 vim_record_jump :: (editor: *Editor, before: Cursor) {
-    for * candidate, id: open_editors {
-        if candidate == editor {
-            history_record_jump(id, before);
-            return;
-        }
-    }
+    if editor.id >= 0 then history_record_jump(editor.id, before);
 }
 
 // ============================================================================

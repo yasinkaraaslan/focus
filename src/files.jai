@@ -1,20 +1,22 @@
 get_file_info_from_full_path :: (abs_path: string, proj_prefix_len := -1) -> File_Info {
     assert(is_absolute_path(abs_path), "Trying to get file info from a non-absolute path. This is a bug.");
 
-    full_path := copy_string(abs_path);  // one allocation, the rest are views into it
-    path, basename, extension, name := path_decomp(full_path);
+    // Important: storing views into the passed string! Make sure it's owned properly
+    path, basename, extension, name := path_decomp(abs_path);
 
     info: File_Info;
-    info.full_path = full_path;
+    info.full_path = abs_path;
     info.name = name;
     if ends_with(path, "/") then path.count -= 1;  // strip the separator
     info.path = path;
+    info.workspace_member_index = find_workspace_member_index(abs_path);
+    info.workspace_depth        = get_workspace_depth(abs_path, info.workspace_member_index);
 
     if proj_prefix_len <= 0 {
-        for project_dirs {
+        for workspace_members {
+            if !it.is_directory continue;
             if begins_with_nocase(path, it.path) && it.path_prefix_len > proj_prefix_len {
                 proj_prefix_len = it.path_prefix_len;
-                info.project_dir_id = xx (it_index + 1);
             }
         }
     }
@@ -23,6 +25,52 @@ get_file_info_from_full_path :: (abs_path: string, proj_prefix_len := -1) -> Fil
     info.icon = get_file_icon(name, extension);
 
     return info;
+}
+
+find_focus_config_file_in_directory :: (dir_path: string) -> string /* temp */ {
+    is_dir, success := is_directory(dir_path);
+    if !is_dir || !success return "";
+
+    config_files: [..] string;
+    config_files.allocator = temp;
+
+    visitor_func :: (file: *File_Visit_Info, config_files: *[..] string) {
+        if ends_with_nocase(file.full_name, ".focus-config") {
+            full_path := copy_temporary_string(file.full_name);
+            path_overwrite_separators(full_path, #char "/");
+            if !platform_path_equals(full_path, get_global_config_path()) {  // make sure we don't use our global config file!
+                array_add_if_unique(config_files, full_path);
+            }
+        }
+    }
+
+    visit_files(dir_path, recursive = false, *config_files, visitor_func, visit_directories = false);
+
+    if !config_files return "";
+
+    if config_files.count == 1 return config_files[0];  // found exactly one file, this is what we want
+
+    result := "";
+
+    if config_files.count > 1 {
+        for config_files {
+            path, basename, extension, name := path_decomp(it);
+            if platform_path_equals(name, ".focus-config") {
+                result = it;  // if the config file is named exactly `.focus-config`, it takes priority
+                break;
+            }
+        }
+        error_message := tprint("Found multiple .focus-config files:%", join(..config_files, separator = "\n- ", before_first = true));
+        if result {
+            error_message = tprint("%\nUsed '%' as config", error_message, result);
+            add_user_warning(error_message);
+        } else {
+            error_message = tprint("%\nNo config was loaded.", error_message);
+            add_user_error(error_message);
+        }
+    }
+
+    return result;
 }
 
 get_file_icon :: (name: string, extension: string) -> Icon {
@@ -279,6 +327,30 @@ path_wildcard_match :: (path: string, wildcard: string) -> bool {
     return _wildcard_match(path, wildcard);
 }
 
+path_is_missing :: (path: string) -> bool {
+    #if OS == .WINDOWS {
+        W :: #import "Windows";
+
+        wide_path, converted := utf8_to_wide(path,, temp);
+        if !converted return false;
+
+        attributes := W.GetFileAttributesW(wide_path);
+        if attributes != W.INVALID_FILE_ATTRIBUTES return false;
+
+        ERROR_PATH_NOT_FOUND :: 3;
+        error := W.GetLastError();
+        return error == W.ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    } else {
+        P :: #import "POSIX";
+
+        stats: P.stat_t;
+        if P.stat(temp_c_string(path), *stats) == 0 return false;
+
+        error := P.errno();
+        return error == P.ENOENT || error == P.ENOTDIR;
+    }
+}
+
 #scope_file
 
 _wildcard_match :: (s: string, pat: string) -> bool {
@@ -399,11 +471,23 @@ RUN_WILDCARD_TESTS :: false;
 
 #scope_export
 
-dir_is_within_project :: (dir_path: string) -> bool, Project_Dir {
-    for project_dirs {
-        if platform_path_equals(dir_path, it.path) || platform_path_contains(dir_path, tprint("%/", it.path)) return true, it;
+path_is_within_project :: (dir_path: string) -> bool, Workspace_Member {
+    for workspace_members {
+        if !it.is_directory continue;
+        if path_is_within_other_path(dir_path, it.path) return true, it;
     }
-    return false, Project_Dir.{};
+    return false, Workspace_Member.{};
+}
+
+path_is_within_other_path :: (path: string, other_path: string) -> bool {
+    // Assuming normalised path separators!
+    if !path || !other_path return false;
+    if !platform_path_begins_with(path, other_path) return false;
+
+    if path.count == other_path.count return true;
+
+    // Need to make sure /path/to/foobar is not counted as being within /path/to/foo
+    return ends_with(other_path, #char "/") || path[other_path.count] == #char "/";
 }
 
 get_parent_dir_path :: (file_path: string) -> string {
@@ -431,12 +515,95 @@ read_a_chunk_of_file_and_scan_for_zeroes :: (path: string) -> found_zeroes: bool
     return false;
 }
 
+get_file_identity :: (path: string) -> File_Identity {
+    #if OS == .WINDOWS {
+        W :: #import "Windows";
+
+        kernel32 :: #system_library "kernel32";
+
+        BY_HANDLE_FILE_INFORMATION :: struct {
+            dwFileAttributes:     u32;
+            ftCreationTime:       W.FILETIME;
+            ftLastAccessTime:     W.FILETIME;
+            ftLastWriteTime:      W.FILETIME;
+            dwVolumeSerialNumber: u32;
+            nFileSizeHigh:        u32;
+            nFileSizeLow:         u32;
+            nNumberOfLinks:       u32;
+            nFileIndexHigh:       u32;
+            nFileIndexLow:        u32;
+        }
+
+        GetFileInformationByHandle :: (
+            handle: W.HANDLE,
+            info: *BY_HANDLE_FILE_INFORMATION
+        ) -> W.BOOL #foreign kernel32;
+
+        #assert(size_of(BY_HANDLE_FILE_INFORMATION) == 52);
+
+        wide_path, converted := utf8_to_wide(path,, temp);
+        if !converted return .{};
+
+        handle := W.CreateFileW(
+            wide_path,
+            0,
+            W.FILE_SHARE_READ | W.FILE_SHARE_WRITE | W.FILE_SHARE_DELETE,
+            creation = W.OPEN_EXISTING,
+            flags_and_attributes = 0
+        );
+        if handle == W.INVALID_HANDLE_VALUE return .{};
+        defer W.CloseHandle(handle);
+
+        info: BY_HANDLE_FILE_INFORMATION;
+        if GetFileInformationByHandle(handle, *info) == .FALSE return .{};
+        if info.nNumberOfLinks != 1 return .{};
+
+        return .{
+            volume = cast(u64) info.dwVolumeSerialNumber,
+            index = (cast(u64) info.nFileIndexHigh << 32) |
+                     cast(u64) info.nFileIndexLow,
+        };
+    } else {
+        P :: #import "POSIX";
+
+        stats: P.stat_t;
+        if P.stat(temp_c_string(path), *stats) != 0 return .{};
+        if !P.S_ISREG(stats.st_mode) return .{};
+        if stats.st_nlink != 1 return .{};
+
+        return .{
+            volume = cast(u64) stats.st_dev,
+            index = cast(u64) stats.st_ino,
+        };
+    }
+}
+
+is_valid :: inline (identity: File_Identity) -> bool {
+    return identity.index > 0;  // NOTE: this is not an OS-level guarantee but our convention (which should be fine for our purposes)
+}
+
+same_identity :: (a: File_Identity, b: File_Identity) -> bool {
+    return a.volume == b.volume && a.index == b.index;
+}
+
+get_file_identity_hash :: (identity: File_Identity) -> u32 {
+    return Hash.get_hash(identity.volume) ^ Hash.get_hash(identity.index);
+}
+
 File_Info :: struct {
     full_path: string;
     name: string;
     path: string;
     icon: Icon;
-    project_dir_id: s8 = 0;  // to be used for sorting
+
+    // For sorting
+    workspace_member_index: s16 = -1;
+    workspace_depth: u8 = 255;
+}
+
+File_Identity :: struct {
+    volume: u64;
+    index: u64;  // for our purposes we treat index = 0 as invalid
 }
 
 init_file_tables :: () {
@@ -453,38 +620,6 @@ forget_ignore_table :: () {
 #scope_file
 
 // Some tables to speed up scanning
-
-Threadsafe_Table :: struct {
-    table: Table(string, bool);
-    lock: Mutex;
-}
-
-init :: (table: *Threadsafe_Table, size: int) {
-    init(*table.lock);
-    table_resize(*table.table, size);
-}
-
-table_find_threadsafe :: (table: *Threadsafe_Table, key: string) -> bool, bool {
-    lock(*table.lock);
-    defer unlock(*table.lock);
-
-    found, value := table_find(*table.table, key);
-    return found, value;
-}
-
-table_set_threadsafe :: (table: *Threadsafe_Table, key: string, value: bool) -> *bool {
-    lock(*table.lock);
-    defer unlock(*table.lock);
-
-    return table_set(*table.table, copy_string(key,, focus_allocator), value);
-}
-
-table_reset_threadsafe :: (table: *Threadsafe_Table) {
-    lock(*table.lock);
-    defer unlock(*table.lock);
-
-    table_reset_keeping_memory(*table.table);
-}
 
 ignore_table:       Threadsafe_Table;
 binary_files_table: Threadsafe_Table;

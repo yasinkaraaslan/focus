@@ -1,6 +1,6 @@
 refresh_open_buffers :: () {
     for * editor : open_editors {
-        buffer := *open_buffers[editor.buffer_id];
+        buffer := get_buffer(editor.buffer_id);
 
         if editor.line_wrap == {
             case .to_disable;   reset_keeping_memory(*editor.wrapped_line_starts); editor.line_wrap = .off;
@@ -20,12 +20,12 @@ refresh_open_buffers :: () {
         session_notify_modified_buffer(editor.buffer_id);
 
         // Maybe mark buffer as not modified if we've made it match the contents on disk
-        if !buffer.readonly then buffer.modified = buffer.meow_hash != calculate_hash(to_view(buffer.bytes));
+        if !buffer.readonly then buffer.modified = buffer.hash != calculate_hash(to_view(buffer.bytes));
         if !buffer.modified then buffer.modified_on_disk = false;  // we've verified that the contents matches that on disk
 
         if !buffer.internal && !buffer.binary {
             finder.need_to_refresh_results = true;
-            open_file_dialog.should_refresh_entries = true;
+            open_file_dialog_invalidate_buffer(buffer);
         }
     }
 }
@@ -33,6 +33,9 @@ refresh_open_buffers :: () {
 put_cursor_in_valid_spot :: (using cursor: *Cursor, buffer: Buffer) {
     pos = clamp(pos, 0, xx buffer.bytes.count);
     sel = clamp(sel, 0, xx buffer.bytes.count);
+
+    pos = to_valid_utf8_char_offset(buffer.bytes, pos);
+    sel = to_valid_utf8_char_offset(buffer.bytes, sel);
 }
 
 insert_string_at_offset :: (buffer: *Buffer, offset: s32, str: string) {
@@ -182,52 +185,51 @@ offset_to_real_line :: (using buffer: Buffer, offset: s64) -> line_num: s32 {
     return search_line_num_by_offset(to_view(line_starts), offset);
 }
 
-Editor_Cursor_Position :: struct { editor_id: s64; cursor_id: s64; coords: Cursor_Coords; }
+Editor_Cursor_Position :: struct { editor_id: Editor_Id; cursor_id: s64; coords: Cursor_Coords; }
 
-remember_cursor_positions :: (buffer_id: s64, in: enum { all_editors; active_editor; }) -> [] Editor_Cursor_Position /* temp */ {
-    buffer := *open_buffers[buffer_id];
+remember_cursor_positions :: (buffer_id: Buffer_Id) -> [] Editor_Cursor_Position /* temp */ {
+    buffer := get_buffer(buffer_id);
 
-    cursor_positions: [..] Editor_Cursor_Position;
-    cursor_positions.allocator = temp;
+    remember_cursors_for_undo(buffer);
 
-    active_editor_id := get_active_editor_id();
+    editor := get_active_editor_and_buffer();
+    if !editor || editor.buffer_id != buffer_id return .[];
 
-    for * editor, editor_id : open_editors {
-        if editor.buffer_id != buffer_id continue;
-        if in == .active_editor && editor_id != active_editor_id continue;
-        editor.refresh_selection = true;
+    editor.refresh_selection = true;
 
-        new_edit_group(buffer, editor);
-
-        for cursor, cursor_id : editor.cursors {
-            array_add(*cursor_positions, Editor_Cursor_Position.{ editor_id, cursor_id, get_real_cursor_coords(buffer, cursor) });
-        }
-    }
-
-    // We also want to remember cursors in the buffer itself for the subsequent undos, preferably from the active editor
-    editor_cursors: [] Cursor;
-    active_editor, _ := get_active_editor_and_buffer();
-    if active_editor && active_editor.buffer_id == buffer_id {
-        editor_cursors = to_view(active_editor.cursors);
-    } else {
-        // Just take any editor
-        for editor : open_editors {
-            if editor.buffer_id == buffer_id {
-                editor_cursors = to_view(editor.cursors);
-                break;
-            }
-        }
-    }
-    if editor_cursors {
-        resize(*buffer.cursors, editor_cursors.count);
-        for * cursor, i : buffer.cursors { cursor.* = editor_cursors[i]; }
+    cursor_positions := NewArray(editor.cursors.count, Editor_Cursor_Position,, temp);
+    for cursor, cursor_id : editor.cursors {
+        cursor_positions[cursor_id] = .{ editor.id, cursor_id, get_real_cursor_coords(buffer, cursor) };
     }
 
     return cursor_positions;
 }
 
-restore_cursor_positions :: (buffer_id: s64, cursor_positions: [] Editor_Cursor_Position) {
-    buffer := *open_buffers[buffer_id];
+remember_cursors_for_undo :: (buffer: *Buffer) {
+    editor := get_active_editor_and_buffer();
+    if !editor || editor.buffer_id != buffer.id {
+        editor = null;
+        for * candidate : open_editors {
+            if candidate.buffer_id != buffer.id continue;
+            editor = candidate;
+            break;
+        }
+    }
+    if !editor return;
+
+    if buffer.edits.count != 0 {
+        new_edit_group(buffer, editor);
+        return;  // new_edit_group already copies the current cursors into buffer.cursors
+    }
+
+    resize(*buffer.cursors, editor.cursors.count);
+    for * cursor, i : buffer.cursors {
+        cursor.* = editor.cursors[i];
+    }
+}
+
+restore_cursor_positions :: (buffer_id: Buffer_Id, cursor_positions: [] Editor_Cursor_Position) {
+    buffer := get_buffer(buffer_id);
     if buffer.dirty then rescan_for_lines(buffer);
 
     tab_size := get_buffer_tab_size(buffer);
@@ -235,7 +237,7 @@ restore_cursor_positions :: (buffer_id: s64, cursor_positions: [] Editor_Cursor_
     max_line := cast(s32) buffer.line_starts.count - 2;
     for position : cursor_positions {
         using position;
-        editor := *open_editors[editor_id];
+        editor := get_editor(editor_id);
 
         pos, sel := coords.pos, coords.sel;
         pos.line = clamp(pos.line, 0, max_line);
@@ -248,7 +250,7 @@ restore_cursor_positions :: (buffer_id: s64, cursor_positions: [] Editor_Cursor_
         cursor.sel = real_coords_to_offset(buffer, sel);
     }
 
-    history_reset_last_seen_cursor();
+    history_reset_last_seen_cursor(buffer_id);
 }
 
 search_line_num_by_offset :: (line_starts: [] s32, offset: s64) -> line_num: s32 {
@@ -423,10 +425,13 @@ remove_crlf_in_place :: inline (str: *string) -> bytes_removed: s64 {
     return remove_crlf_in_place(cast(*[] u8) str);
 }
 
-rescan_for_lines :: (using buffer: *Buffer) {
+rescan_for_lines :: (buffer: *Buffer) {
     lock(*buffer.content_lock);
-    defer unlock(*buffer.content_lock);
+    rescan_for_lines_no_lock(*buffer.data);
+    unlock(*buffer.content_lock);
+}
 
+rescan_for_lines_no_lock :: (using buffer_data: *Buffer_Data) {
     if dirty {
         was_dirty_during_frame = true;
         dirty = false;
@@ -529,10 +534,14 @@ rescan_for_wrapped_lines :: (editor: *Editor, buffer: Buffer) {
     add(*editor.wrapped_line_starts, cast(s32) buffer.bytes.count);  // last line
 }
 
+
 retokenize :: (buffer: *Buffer) {
     lock(*buffer.content_lock);
-    defer unlock(*buffer.content_lock);
+    retokenize_no_lock(*buffer.data);
+    unlock(*buffer.content_lock);
+}
 
+retokenize_no_lock :: (buffer: *Buffer_Data) {
     assert(!buffer.dirty);
     buffer.needs_tokenizing = false;
 
@@ -569,13 +578,13 @@ retokenize :: (buffer: *Buffer) {
     }
 }
 
-buffer_needs_tokenizing :: (buffer: Buffer) -> bool {
+buffer_needs_tokenizing :: (buffer: Buffer_Data) -> bool {
     return
         (buffer.needs_tokenizing || buffer.tokens.count != buffer.bytes.count) &&
         (get_tokenize_function(buffer.lang) != null || buffer.tokens.count > 0);
 }
 
-tokenize_for_indentation :: (buffer: *Buffer) -> [] Indentation_Token /* temp */ {
+tokenize_for_indentation :: (buffer: *Buffer_Data) -> [] Indentation_Token /* temp */ {
     // NOTE: all tokenizers here must return temporary storage!
     if buffer.lang == {
         case .Jai;          return tokenize_jai_for_indentation(buffer);
@@ -762,66 +771,59 @@ offset_is_within_multiline_token :: (tokens: [] Indentation_Token, offset: s32) 
     return token.type == .maybe_multiline && (token.start + token.len) >= offset;
 }
 
-save_buffer_to_file :: (buffer: *Buffer, buffer_id: s64, file_path: string) {
+save_buffer_to_file :: (buffer: *Buffer, file_path: string) {
     // Two scenarios here:
     // 1. We're saving a new buffer to a file (in this case has_file=false)
     // 2. We're saving an existing buffer using "save as"
 
     if buffer.has_file && platform_path_equals(buffer.file.full_path, file_path) {
         log("Tried to 'save as' into the same file: %", file_path);
-        save_buffer(buffer, buffer_id);
+        save_buffer(buffer);
         return;
     }
 
     if !buffer.has_file && !buffer.readonly {
         // We're saving a new buffer into a file (and the path has been chosen already)
+        lock(*buffer.metadata_lock);
         buffer.has_file = true;
-        buffer.file = get_file_info_from_full_path(file_path);
+        buffer.file = get_file_info_from_full_path(copy_string(file_path));
         buffer.lang = get_lang_from_path(file_path);
-        recalculate_settings(buffer);
+        buffer.settings_revision += 1;
+        unlock(*buffer.metadata_lock);
         buffer.needs_tokenizing = true;
 
-        lock(*open_buffers_lock);
-        {
-            found_existing, existing_buffer_id := table_find(*buffers_table, file_path);
-            if found_existing {
-                assert(buffer_id != existing_buffer_id, "Buffer without a file was added to the buffer table. This is a bug.");
-                // The user chose to save the buffer into an existing file. OK.
-                // Mark the old buffer as deleted and use the new one
-                removed := table_remove(*buffers_table, file_path);
-                assert(removed, "For some reason table_remove failed. This is a very unexpected bug.");
-                existing_buffer := *open_buffers[existing_buffer_id];
-                existing_buffer.deleted  = true;
-                existing_buffer.modified = false;
-                existing_buffer.modified_on_disk = false;
+        found_existing, existing_buffer_id := table_find(*buffers_table, file_path);
+        if found_existing {
+            assert(buffer.id != existing_buffer_id, "Buffer without a file was added to the buffer table. This is a bug.");
+            // The user chose to save the buffer into an existing file. OK.
+            // Mark the old buffer as deleted and use the new one
+            removed := table_remove(*buffers_table, file_path);
+            assert(removed, "For some reason table_remove failed. This is a very unexpected bug.");
+            existing_buffer := get_buffer(existing_buffer_id);
+            existing_buffer.deleted  = true;
+            existing_buffer.modified = false;
+            existing_buffer.modified_on_disk = false;
 
-                reroute_editors_to_new_buffer(existing_buffer_id, buffer_id);
-            }
-
-            table_add(*buffers_table, copy_string(file_path), buffer_id);
+            reroute_editors_to_new_buffer(existing_buffer_id, buffer.id);
         }
-        unlock(*open_buffers_lock);
 
-        save_buffer(buffer, buffer_id, overwrite = true);
+        table_add(*buffers_table, copy_string(file_path), buffer.id);
+
+        save_buffer(buffer, overwrite = true);
     } else {
         // We're "saving as", in which case we want to create a new buffer and also keep the current buffer
         if buffer.dirty rescan_for_lines(buffer);
 
         // Use the destination's settings without changing the original buffer.
         save_as_buffer := buffer.*;
-        save_as_buffer.content_lock = .{};
-        init_buffer(*save_as_buffer);
-        defer destroy(*save_as_buffer.content_lock);
         save_as_buffer.file = get_file_info_from_full_path(file_path);
         defer free(save_as_buffer.file.full_path);
         save_as_buffer.has_file = true;
         save_as_buffer.lang = get_lang_from_path(file_path);
-        save_as_buffer.settings = null;
-        recalculate_settings(*save_as_buffer);
-        defer if save_as_buffer.settings then free(save_as_buffer.settings,, focus_allocator);
+        save_as_settings := resolve_settings(context.config, *save_as_buffer);
 
-        buffer_contents, is_crlf := get_buffer_contents_for_writing(save_as_buffer);
-        if get_settings(save_as_buffer).insert_final_newline_on_save && buffer_contents && !ends_with(buffer_contents, cast(u8) #char "\n") {
+        buffer_contents, is_crlf := get_buffer_contents_for_writing(save_as_buffer, *save_as_settings);
+        if save_as_settings.insert_final_newline_on_save && buffer_contents && !ends_with(buffer_contents, cast(u8) #char "\n") {
             buffer_contents = tprint("%1%2", buffer_contents, ifx is_crlf then "\r\n" else "\n");
         }
         success := write_entire_file(file_path, buffer_contents);
@@ -837,20 +839,29 @@ save_buffer_to_file :: (buffer: *Buffer, buffer_id: s64, file_path: string) {
         assert(!created, "Buffer is unexpectedly created when it was supposed to already exist");
         if new_id < 0 return;  // logged elsewhere
 
-        reroute_editors_to_new_buffer(buffer_id, new_id);
-        update_window_title(open_editors[get_active_editor_id()].buffer_id);
+        reroute_editors_to_new_buffer(buffer.id, new_id);
+        _, active_buffer := get_active_editor_and_buffer();
+        if active_buffer {
+            update_window_title(active_buffer.id);
+            if active_buffer.id == new_id then remember_last_file_backed_buffer(active_buffer);
+        }
         update_most_recent_buffers(new_id);
+        file_watcher_ignore_pending_results(new_id);
     }
 
     start_watching_file_if_not_already(file_path);
 }
 
-save :: (buffer_id: s64) -> saved_or_deferred: bool {
-    buffer := *open_buffers[buffer_id];
+save :: (buffer_id: Buffer_Id) -> saved_or_deferred: bool {
+    buffer := get_buffer(buffer_id);
     if buffer.readonly || buffer.internal return true;
 
-    if buffer.has_file {
-        saved := save_buffer(buffer, buffer_id);
+    if buffer.modified_on_disk {
+        // Don't save without showing a confirmation dialog
+        defer_action_overwrite_buffer(buffer_id);
+        return true;
+    } else if buffer.has_file {
+        saved := save_buffer(buffer);
         return saved || !buffer.error_when_saving;
     } else {
         defer_action_save_as(buffer_id);
@@ -858,19 +869,19 @@ save :: (buffer_id: s64) -> saved_or_deferred: bool {
     }
 }
 
-save_buffer :: (using buffer: *Buffer, buffer_id: s64, overwrite := false) -> saved: bool {
+save_buffer :: (using buffer: *Buffer, overwrite := false) -> success: bool {
     if readonly return false;
 
     assert(has_file, "Trying to save a buffer without an associated file. This is a bug.");
     error_when_saving = false;
 
     if !overwrite && file_exists(file.full_path) {
-        if !reload_from_disk(buffer_id, show_user_messages = true) {
+        if !reload_from_disk(buffer.id, show_user_messages = true) {
             error_when_saving = true;
             return false;
         }
         if modified_on_disk {
-            defer_action_overwrite_buffer(buffer_id);
+            defer_action_overwrite_buffer(buffer.id);
             return false;
         }
     }
@@ -879,7 +890,7 @@ save_buffer :: (using buffer: *Buffer, buffer_id: s64, overwrite := false) -> sa
     buffer_settings := get_settings(buffer);
 
     if buffer_settings.strip_trailing_whitespace_on_save != .disabled {
-        strip_trailing_whitespace(buffer, buffer_id, except_lines_with_cursor = buffer_settings.strip_trailing_whitespace_on_save == .except_lines_with_cursor);
+        strip_trailing_whitespace(buffer, except_lines_with_cursor = buffer_settings.strip_trailing_whitespace_on_save == .except_lines_with_cursor);
     }
     if buffer_settings.insert_final_newline_on_save then insert_final_newline(buffer);  // important to do it after stripping
 
@@ -888,11 +899,18 @@ save_buffer :: (using buffer: *Buffer, buffer_id: s64, overwrite := false) -> sa
     success := write_entire_file(file.full_path, buffer_contents);
 
     if success {
+        file_watcher_ignore_pending_results(buffer.id);
+
+        new_identity := get_file_identity(file.full_path);
+        lock(*metadata_lock);
+        file_identity = new_identity;
+        unlock(*metadata_lock);
+
         modified = false;
         modified_on_disk = false;
         deleted = false;
 
-        meow_hash = calculate_hash(to_view(bytes));
+        hash = calculate_hash(to_view(bytes));
 
         error_when_saving = false;
     } else {
@@ -900,21 +918,28 @@ save_buffer :: (using buffer: *Buffer, buffer_id: s64, overwrite := false) -> sa
         add_user_error("Couldn't save file:\n%", file.full_path);
     }
 
+    lock(*metadata_lock);
     remember_last_mod_info(buffer);
-    active_editor_id := get_active_editor_id();
-    if active_editor_id >= 0 && active_editor_id < open_editors.count then update_window_title(open_editors[active_editor_id].buffer_id);
+    unlock(*metadata_lock);
+
+    _, active_buffer := get_active_editor_and_buffer();
+    if active_buffer {
+        update_window_title(active_buffer.id);
+        if success then remember_last_file_backed_buffer(active_buffer);
+    }
 
     // The config will attempt to refresh again on a file watcher message, but it should exit early because it will be unchanged.
     // We're doing it here because this way we always refresh right away, without waiting for a message to wake us up
     maybe_defer_refresh_config_or_theme(buffer.file.full_path);
 
     redraw_requested = true;
-    return success;
+
+    return !error_when_saving;
 }
 
-reroute_editors_to_new_buffer :: (old_buffer_id: s64, new_buffer_id: s64) {
-    old_buffer := *open_buffers[old_buffer_id];
-    new_buffer := *open_buffers[new_buffer_id];
+reroute_editors_to_new_buffer :: (old_buffer_id: Buffer_Id, new_buffer_id: Buffer_Id) {
+    old_buffer := get_buffer(old_buffer_id);
+    new_buffer := get_buffer(new_buffer_id);
 
     for * editor : open_editors {
         if editor.buffer_id != old_buffer_id  continue;
@@ -943,13 +968,13 @@ delete_buffer_from_disk :: (using buffer: *Buffer) -> deleted: bool {
     modified_on_disk = false;
 
     finder.need_to_refresh_results = true;
-    open_file_dialog.should_refresh_entries = true;
+    open_file_dialog_invalidate_buffer(buffer);
 
     if file_is_watched(file_path) then stop_watching_file(file_path);
     return true;
 }
 
-strip_trailing_whitespace :: (using buffer: *Buffer, buffer_id: s64, except_lines_with_cursor := false) {
+strip_trailing_whitespace :: (using buffer: *Buffer, except_lines_with_cursor := false) {
     auto_release_temp();
 
     tab_size := get_buffer_tab_size(buffer);
@@ -959,7 +984,7 @@ strip_trailing_whitespace :: (using buffer: *Buffer, buffer_id: s64, except_line
     active_cursors: [] s32;
     {
         editor, _ := get_active_editor_and_buffer();
-        if editor && editor.buffer_id == buffer_id {
+        if editor && editor.buffer_id == buffer.id {
             active_cursors = NewArray(editor.cursors.count, s32,, allocator = temp);
             for * active_cursors  it.* = editor.cursors[it_index].pos;
         }
@@ -1007,7 +1032,7 @@ strip_trailing_whitespace :: (using buffer: *Buffer, buffer_id: s64, except_line
 
     // Only remember and restore cursor positions in the active editor.
     // Any other editors will be handled by the edit notifications
-    cursor_positions := remember_cursor_positions(buffer_id, in = .active_editor);
+    cursor_positions := remember_cursor_positions(buffer.id);
 
     // Apply the delete edits
     offset_difference: s32 = 0;
@@ -1019,8 +1044,8 @@ strip_trailing_whitespace :: (using buffer: *Buffer, buffer_id: s64, except_line
         offset_difference += range.end - range.start;
     }
 
-    restore_cursor_positions(buffer_id, cursor_positions);
-    refresh_all_editors_for_buffer(buffer_id);
+    restore_cursor_positions(buffer.id, cursor_positions);
+    refresh_all_editors_for_buffer(buffer.id);
 }
 
 indentation_detect_from_buffer_contents :: (buffer: *Buffer) {
@@ -1049,7 +1074,7 @@ indentation_use_defaults_for_buffer :: (using buffer: *Buffer) {
 
 Replace_Edit :: struct { range: Offset_Range; new_string: string; }
 
-indentation_convert_to_tabs_for_buffer :: (buffer: *Buffer, buffer_id: s64) {
+indentation_convert_to_tabs_for_buffer :: (buffer: *Buffer) {
     auto_release_temp();
 
     tab_size := get_buffer_tab_size(buffer);
@@ -1073,7 +1098,7 @@ indentation_convert_to_tabs_for_buffer :: (buffer: *Buffer, buffer_id: s64) {
     }
 
     // Apply the edits
-    cursor_positions := remember_cursor_positions(buffer_id, in = .active_editor);
+    cursor_positions := remember_cursor_positions(buffer.id);
 
     offset_difference: s32 = 0;
     for edit : replace_edits {
@@ -1084,14 +1109,14 @@ indentation_convert_to_tabs_for_buffer :: (buffer: *Buffer, buffer_id: s64) {
         offset_difference += cast(s32) edit.new_string.count - (range.end - range.start);
     }
 
-    restore_cursor_positions(buffer_id, cursor_positions);
-    refresh_all_editors_for_buffer(buffer_id);
+    restore_cursor_positions(buffer.id, cursor_positions);
+    refresh_all_editors_for_buffer(buffer.id);
 
     buffer.indentation.type = .tabs;
     // Not setting the size because tabs use defaults unless explicitly set
 }
 
-indentation_convert_to_spaces_for_buffer :: (buffer: *Buffer, buffer_id: s64) {
+indentation_convert_to_spaces_for_buffer :: (buffer: *Buffer) {
     auto_release_temp();
 
     tab_size := get_buffer_tab_size(buffer);
@@ -1112,7 +1137,7 @@ indentation_convert_to_spaces_for_buffer :: (buffer: *Buffer, buffer_id: s64) {
     }
 
     // Apply the edits
-    cursor_positions := remember_cursor_positions(buffer_id, in = .active_editor);
+    cursor_positions := remember_cursor_positions(buffer.id);
 
     offset_difference: s32 = 0;
     for edit : replace_edits {
@@ -1123,8 +1148,8 @@ indentation_convert_to_spaces_for_buffer :: (buffer: *Buffer, buffer_id: s64) {
         offset_difference += cast(s32) edit.new_string.count - (range.end - range.start);
     }
 
-    restore_cursor_positions(buffer_id, cursor_positions);
-    refresh_all_editors_for_buffer(buffer_id);
+    restore_cursor_positions(buffer.id, cursor_positions);
+    refresh_all_editors_for_buffer(buffer.id);
 
     buffer_settings := get_settings(buffer);
     buffer.indentation.type = .spaces;
@@ -1158,26 +1183,29 @@ insert_final_newline :: (using buffer: *Buffer) {
     rescan_for_lines(buffer);
 }
 
-remember_last_mod_info :: (using buffer: *Buffer) {
+remember_last_mod_info :: (using buffer: *Buffer_Data) {
     assert(has_file, "Trying to remember last modtime and size of a buffer with no file. This is a bug");
 
     modtime_apollo, size, success := file_modtime_and_size(file.full_path);
     if success {
-        mod_info.last_modtime = modtime_apollo;
-        mod_info.last_size    = cast(s32) size;
+        last_modtime, conversion_success := to_nanoseconds(modtime_apollo);
+        if conversion_success {
+            mod_info.last_modtime = last_modtime;
+        }
+        mod_info.last_size = size;
     } else {
         log_error("Couldn't get modtime and size of file %\n", file.full_path);
     }
 }
 
-buffer_file_has_changed_on_disk :: (using buffer: *Buffer) -> changed: bool {
-    assert(has_file);
-    modtime_apollo, size, success := file_modtime_and_size(file.full_path);
+file_has_changed_on_disk :: (path: string, mod_info: Buffer.Mod_Info) -> changed: bool {
+    modtime_apollo, size, success := file_modtime_and_size(path);
     if !success {
-        log_error("Couldn't get modtime and size of %\n", file.full_path);
-        return true;  // consider changed
+        return true;  // consider changed. Maybe the file was deleted
     }
-    return modtime_apollo != mod_info.last_modtime || size != mod_info.last_size;
+    modtime, conversion_success := to_nanoseconds(modtime_apollo);
+    if !conversion_success return true;
+    return  modtime != mod_info.last_modtime || size != mod_info.last_size;
 }
 
 is_empty :: (using buffer: Buffer, line_num: s32) -> bool {
@@ -1185,7 +1213,7 @@ is_empty :: (using buffer: Buffer, line_num: s32) -> bool {
     return is_all_whitespace(s);
 }
 
-get_real_line_as_string :: (using buffer: Buffer, line_num: s32) -> string {
+get_real_line_as_string :: (buffer: Buffer_Data, line_num: s32) -> string {
     assert(!buffer.dirty);
     return _get_line_as_string(buffer, to_view(buffer.line_starts), line_num);
 }
@@ -1195,7 +1223,7 @@ get_line_as_string :: (editor: Editor, buffer: Buffer, line_num: s32) -> string 
     return _get_line_as_string(buffer, get_line_starts(editor, buffer), line_num);
 }
 
-_get_line_as_string :: (buffer: Buffer, line_starts: [] s32, line_num: s32) -> string {
+_get_line_as_string :: (buffer: Buffer_Data, line_starts: [] s32, line_num: s32) -> string {
     if line_num < 0 || line_num >= line_starts.count - 1 return "";
 
     start := line_starts[line_num];
@@ -1208,11 +1236,11 @@ _get_line_as_string :: (buffer: Buffer, line_starts: [] s32, line_num: s32) -> s
     return result;
 }
 
-get_buffer_contents_for_writing :: (buffer: Buffer) -> string /* temp */, is_crlf: bool {
+get_buffer_contents_for_writing :: (buffer: Buffer, settings_override: *Settings = null) -> string /* temp */, is_crlf: bool {
     buffer_contents: string;
     is_crlf: bool;
 
-    buffer_settings := get_settings(buffer);
+    buffer_settings := ifx settings_override then settings_override else get_settings(buffer);
 
     if (buffer.crlf && buffer_settings.line_endings == .preserve) || buffer_settings.line_endings == .crlf {
         b: String_Builder;
@@ -1241,22 +1269,15 @@ get_buffer_contents_for_writing :: (buffer: Buffer) -> string /* temp */, is_crl
     return buffer_contents, is_crlf;
 }
 
-create_an_empty_buffer :: () -> buffer_id: s64, created: bool {
-    // Create a new buffer
-    lock(*open_buffers_lock);
-    defer unlock(*open_buffers_lock);
+create_an_empty_buffer :: () -> buffer_id: Buffer_Id, created: bool {
+    buffer_id, buffer := register_new_buffer();
 
-    buffer_id := open_buffers.count;
-    buffer := bucket_array_add(*open_buffers);
-    init_buffer(buffer);
-    buffer.has_file = false;
-
-    if config.settings.line_endings == .crlf {
+    if context.config.settings.line_endings == .crlf {
         buffer.crlf = true;
     }
 
     // These values will be overwritten later if `detect_intentation` is true
-    buffer.indentation.type = config.settings.indent_using;
+    buffer.indentation.type = context.config.settings.indent_using;
     buffer.indentation.size = 0;
 
     rescan_for_lines(buffer);
@@ -1265,28 +1286,14 @@ create_an_empty_buffer :: () -> buffer_id: s64, created: bool {
     return buffer_id, true;
 }
 
-find_or_create_buffer :: (path: string, index_definitions := false) -> buffer_id: s64, created: bool {
+load_buffer_data_from_file :: (path: string) -> success: bool, Buffer_Data {
     #if OS == .WINDOWS {
-        if path.count > 248 return -1, false;  // Windows bad
+        if path.count > 248  return false, .{};  // Windows doesn't handle long paths by default. We can handle them someday.
     }
-    lock(*open_buffers_lock);
+    buffer_data: Buffer_Data;
 
-    found_buffer, buffer_id := table_find(*buffers_table, path);
-    buffer: *Buffer = ---;
-
-    if !found_buffer {
-        buffer_id = open_buffers.count;
-        buffer = bucket_array_add(*open_buffers);
-        init_buffer(buffer);
-        table_add(*buffers_table, copy_string(path), buffer_id);  // It should be ok to leak some memory here when we no longer need a buffer
-    }
-
-    unlock(*open_buffers_lock);  // only hold the lock when it's critical
-
-    if found_buffer return buffer_id, false;
-
-    // Create and load file
     file_data, success := read_entire_file(path);
+
     load_error := "";
     if !success {
         load_error = sprint("Couldn't load file '%'", path);
@@ -1294,68 +1301,237 @@ find_or_create_buffer :: (path: string, index_definitions := false) -> buffer_id
         load_error = sprint("Couldn't load file '%' because it exceeds the maximum buffer size of 2,147,483,647 bytes", path);
     } else if is_file_binary(file_data) {
         load_error = sprint("Couldn't display file '%' because it's either binary or contains non-UTF8 characters.", path);
-        buffer.binary = true;
+        buffer_data.binary = true;
     }
 
     if load_error {
         free(file_data);
         file_data = load_error;
-        buffer.readonly = true;
-        buffer.lang = .Plain_Text;
+        buffer_data.readonly = true;
+        buffer_data.lang = .Plain_Text;
     } else {
-        buffer.lang = get_lang_from_path(path);
+        buffer_data.lang = get_lang_from_path(path);
     }
 
-    // Fill in buffer data
-    buffer.file = get_file_info_from_full_path(path);
-    buffer.has_file = true;
-    remember_last_mod_info(buffer);
+    buffer_data.file = get_file_info_from_full_path(copy_string(path));
+    buffer_data.file_identity = get_file_identity(path);
+    buffer_data.has_file = true;
 
-    lock(*buffer.content_lock);
-    buffer.bytes = from_view(to_bytes(file_data));
-    bytes_removed := remove_crlf_in_place(*buffer.bytes);
-    unlock(*buffer.content_lock);
+    remember_last_mod_info(*buffer_data);
 
-    buffer.crlf = bytes_removed > 0;
-    buffer.meow_hash = calculate_hash(to_view(buffer.bytes));
+    buffer_data.bytes = from_view(to_bytes(file_data));
+    bytes_removed := remove_crlf_in_place(*buffer_data.bytes);
+    buffer_data.crlf = bytes_removed > 0;
+    buffer_data.hash = calculate_hash(to_view(buffer_data.bytes));
 
-    rescan_for_lines(buffer);
-    retokenize(buffer);
+    rescan_for_lines_no_lock(*buffer_data);
+    retokenize_no_lock(*buffer_data);
 
-    recalculate_settings(buffer);
+    return true, buffer_data;
+}
+
+publish_prepared_buffer :: (buffer_data: *Buffer_Data) -> Buffer_Id {
+    buffer_id, buffer := register_new_buffer();
+    table_add(*buffers_table, copy_string(buffer_data.file.full_path), buffer_id);
+    buffer.data = buffer_data;
+    buffer_data.* = .{};
 
     // These values will be overwritten later if `detect_intentation` is true
     buffer.indentation.type = get_default_indent_using(buffer);
     buffer.indentation.size = 0;
 
-    if index_definitions && buffer.lang == .Jai then refresh_jai_definition_index(buffer);
-    if index_definitions && buffer.lang == .C then refresh_c_definition_index(buffer);
+    if buffer.lang == .Jai then refresh_jai_definition_index(buffer);
+    if buffer.lang == .C   then refresh_c_definition_index(buffer);
+
+    return buffer.id;
+}
+
+replace_buffer_data :: (buffer: *Buffer, buffer_data: Buffer_Data) {
+    assert(buffer.has_file && buffer.file.full_path);
+    assert(buffer_data.has_file);
+    assert(platform_path_equals(buffer.file.full_path, buffer_data.file.full_path));
+
+    if buffer_data.readonly && !buffer_data.binary {
+        log_error("%\n", to_string(buffer_data.bytes));
+        return;
+    }
+
+    lock(*buffer.metadata_lock);
+    buffer.mod_info = buffer_data.mod_info;
+    buffer.file_identity = buffer_data.file_identity;
+    unlock(*buffer.metadata_lock);
+
+    if buffer.deleted {
+        buffer.deleted = false;
+        finder.need_to_refresh_results = true;
+        open_file_dialog_invalidate_buffer(buffer);
+    }
+
+    if buffer_data.binary then buffer.readonly = true;
+
+    if buffer.hash == buffer_data.hash return;
+
+    buffer.hash = buffer_data.hash;
+    buffer.crlf = buffer_data.crlf;
+
+    if buffer.modified {
+        buffer.modified_on_disk = true;
+    } else {
+        buffer.modified_on_disk = false;
+
+        apply_contents(buffer, to_string(buffer_data.bytes));
+
+        buffer.needs_tokenizing = true;
+    }
+
+    finder.need_to_refresh_results = true;
+    open_file_dialog_invalidate_buffer(buffer);
+
+    refresh_all_editors_for_buffer(buffer.id);
+}
+
+find_or_create_buffer :: (path: string) -> buffer_id: Buffer_Id, created: bool {
+    found_buffer, buffer_id := table_find(*buffers_table, path);
+    if found_buffer return buffer_id, false;
+
+    loaded, buffer_data := load_buffer_data_from_file(path);
+    if !loaded return -1, false;
+
+    buffer_id = publish_prepared_buffer(*buffer_data);
 
     return buffer_id, true;
 }
 
-find_buffer_id_by_path :: (path: string) -> buffer_id: s64 {
-    lock(*open_buffers_lock);
-    defer unlock(*open_buffers_lock);
+get_lang_from_path :: (full_path: string) -> Buffer.Lang {
+    lang: Buffer.Lang = .Plain_Text;
 
-    found_buffer, buffer_id := table_find(*buffers_table, path);
-    if found_buffer return buffer_id;
+    path_, basename, extension, basename_with_extension := path_decomp(full_path);
 
-    return -1;
+    for context.config.workspace.file_associations {
+        if path_wildcard_match(basename_with_extension, it.wildcard) return it.lang;
+    }
+
+    // Get lang from the builtin mapping
+    lowercase_extension := to_lower_copy(extension,, temp);
+    if lowercase_extension == {
+        case "jai";             lang = .Jai;
+        case "cs";              lang = .CSharp;
+        case "d";               lang = .D;
+        case "dart";            lang = .Dart;
+        case "focus-config";    lang = .Focus_Config;
+        case "focus-theme";     lang = .Focus_Theme;
+        case "go";              lang = .Golang;
+        case "lua";             lang = .Lua;
+        case "luau";            lang = .Luau;
+        case "java";            lang = .Java;
+        case "vala";            lang = .Vala;
+        case "vapi";            lang = .Vala;
+        case "odin";            lang = .Odin;
+        case "ps1";             lang = .Powershell;
+        case "py";              lang = .Python;
+        case "rpy";             lang = .RenPy;
+        case "rs";              lang = .Rust;
+        case "json";            lang = .Json;
+        case "toml";            lang = .Toml;
+        case "yang";            lang = .Yang;
+        case "zig";             lang = .Zig;
+        case "tal";             lang = .Uxntal;
+        case "md";              lang = .Markdown;
+        case "bat";             lang = .Batch;
+        case "cmd";             lang = .Batch;
+        case "swift";           lang = .Swift;
+
+        case "ts";              lang = .Js;
+        case "tsx";             lang = .Js;
+        case "jsx";             lang = .Js;
+        case "js";              lang = .Js;
+
+        case "vert";            lang = .Glsl;
+        case "frag";            lang = .Glsl;
+        case "geom";            lang = .Glsl;
+        case "tese";            lang = .Glsl;
+        case "tesc";            lang = .Glsl;
+        case "glsl";            lang = .Glsl;
+        case "comp";            lang = .Glsl;
+
+        case "hlsl";            lang = .Hlsl;
+        case "hlsli";           lang = .Hlsl;
+        case "fx";              lang = .Hlsl;
+        case "fxh";             lang = .Hlsl;
+
+        case "c";               lang = .C;
+        case "h";               lang = .C;
+        case "inl";             lang = .Cpp;
+        case "cpp";             lang = .Cpp;
+        case "cxx";             lang = .Cpp;
+        case "c++";             lang = .Cpp;
+        case "hpp";             lang = .Cpp;
+        case "ipp";             lang = .Cpp;
+        case "cc";              lang = .Cpp;
+        case "hh";              lang = .Cpp;
+        case "m";               lang = .Cpp;
+        case "mm";              lang = .Cpp;
+        case "tpp";             lang = .Cpp;
+
+        case "html";            lang = .Html;
+        case "htm";             lang = .Html;
+        case "xhtml";           lang = .Html;
+        case "vue";             lang = .Vue;
+        case "css";             lang = .Css;
+        case "scss";            lang = .Css;
+
+        case "xml";             lang = .Xml;
+        case "xsd";             lang = .Xml;
+        case "dtd";             lang = .Xml;
+        case "xaml";            lang = .Xml;
+        case "svg";             lang = .Xml;
+        case "vcproj";          lang = .Xml;
+        case "vcxproj";         lang = .Xml;
+        case "csproj";          lang = .Xml;
+
+        case "sh";              lang = .Shell;
+        case "shlib";           lang = .Shell;
+        case "bash";            lang = .Shell;
+        case "zsh";             lang = .Shell;
+
+        case "mk";              lang = .Makefile;
+        case "mak";             lang = .Makefile;
+        case "make";            lang = .Makefile;
+
+        case "ini";             lang = .Ini;
+
+        case "diff";            lang = .Diff;
+        case "patch";           lang = .Diff;
+
+        case;
+            // Files named `.focus_config` are assumed to have no extension
+            if equal_nocase(basename_with_extension, ".focus-config") {
+                lang = .Focus_Config;
+            } else if equal_nocase(basename_with_extension, "makefile") ||
+                      equal_nocase(basename_with_extension, "gnumakefile") ||
+                      equal_nocase(basename_with_extension, "bsdmakefile") ||
+                      (lowercase_extension != "txt" &&
+                       (equal_nocase(basename, "makefile") || equal_nocase(basename, "gnumakefile") || equal_nocase(basename, "bsdmakefile"))) {
+                lang = .Makefile;
+            }
+    }
+
+    if equal_nocase(basename_with_extension, "FOCUS-CHANGELOG.txt") then lang = .Todo;
+
+    return lang;
 }
 
-get_buffer_name :: (buffer: Buffer) -> string {
+get_buffer_name :: (buffer: Buffer_Data) -> string {
+    // TODO: cleanup
     // NOTE: After deleting using "Delete Current File", `has_file` could be false while buffer.file still exists (because we don't override it).
     //       So if we fail the `has_file` check, check the `file.full_path` as well to see if there is still a valid name that the buffer can draw.
     if buffer.has_file || buffer.file.full_path || buffer.readonly return buffer.file.name;
-
-    tab_size := get_buffer_tab_size(buffer);
 
     for 0..buffer.line_starts.count-2 {
         line := trim(get_real_line_as_string(buffer, xx it), "\t \r\n");
         name := copy_temporary_string(line);
         replace_chars(name, "\t", xx #char " ");  // remove tabs from the middle
-        if name return take_first_n_chars(name, min(50, name.count), tab_size);
+        if name return take_first_n_chars(name, min(50, name.count));
     }
 
     return "<new file>";
@@ -1363,8 +1539,9 @@ get_buffer_name :: (buffer: Buffer) -> string {
 
 get_default_indent_using :: (buffer: Buffer) -> Indentation {
     if buffer.lang == .Makefile {
-        for * config.file_specific_settings {
-            if it.overrides.indent_using.is_set && buffer_matches_file_specific_rules(buffer, it.match_rules) {
+        b := buffer;
+        for * context.config.file_specific_settings {
+            if it.overrides.indent_using.is_set && buffer_matches_file_specific_rules(*b, it.match_rules) {
                 return get_settings(buffer).indent_using;
             }
         }
@@ -1516,20 +1693,25 @@ detect_and_set_indentation :: (using buffer: *Buffer) -> enum { success; error; 
     }
 }
 
-refresh_buffer_from_disk_by_path :: (path: string, check_modtime := false) {
+// TODO: this may no longer be needed, review and simplify
+refresh_buffer_from_disk_by_path :: (path: string) {
     is_dir, is_dir_success := is_directory(path);
-    if is_dir || !is_dir_success || !file_exists(path) {
+    if !is_dir_success && !path_is_missing(path) return;
+
+    if is_dir || !is_dir_success {
         // Either this is a dir, or a deleted dir, or a deleted file.
 
         // Find if there's an existing buffer already and mark it as deleted
-        lock(*open_buffers_lock);
-        found_buffer, buffer_id := table_find(*buffers_table, path);
-        if found_buffer {
-            open_buffers[buffer_id].deleted = true;
-            finder.need_to_refresh_results = true;
-            open_file_dialog.should_refresh_entries = true;
+        buffer_id := find_buffer_id_by_path(path);
+        if buffer_id >= 0 {
+            buffer := get_buffer(buffer_id);
+            if !buffer.deleted {
+                buffer.time_when_deleted = frame_time64;
+                buffer.deleted = true;
+                finder.need_to_refresh_results = true;
+                open_file_dialog_invalidate_buffer(buffer);
+            }
         }
-        unlock(*open_buffers_lock);
 
         return;
     }
@@ -1537,35 +1719,44 @@ refresh_buffer_from_disk_by_path :: (path: string, check_modtime := false) {
     maybe_defer_refresh_config_or_theme(path);
 
     buffer_id, created := find_or_create_buffer(path);
-    if created return;
+    if created {
+        finder.need_to_refresh_results = true;
+        open_file_dialog_invalidate_file(path);
+        return;
+    }
+
     if buffer_id < 0 {
         log_error("Couldn't open file because path is too long for Windows: %\n", path);
         return;
     }
 
-    buffer := *open_buffers[buffer_id];
+    buffer := get_buffer(buffer_id);
 
     // If we got to this point, the file definitely exists. Mark it as not deleted.
     // This will "undelete" previously deleted files, which is helpful when e.g. a user
     // switches branches in version control
+    was_deleted := buffer.deleted;
     buffer.deleted = false;
-    open_file_dialog.should_refresh_entries = true;
 
-    if check_modtime && !buffer.num_editors_open && !buffer_file_has_changed_on_disk(buffer) return;
+    if !was_deleted && !file_has_changed_on_disk(buffer.file.full_path, buffer.mod_info) {
+        new_identity := get_file_identity(path);
+        lock(*buffer.metadata_lock);
+        buffer.file_identity = new_identity;
+        unlock(*buffer.metadata_lock);
+    } else {
+        assert(platform_path_equals(path, buffer.file.full_path));
 
-    // Buffer may have changed on disk - reload and compare hashes to be sure
-    assert(platform_path_equals(path, buffer.file.full_path));
-
-    reload_from_disk(buffer_id);
-
-    finder.need_to_refresh_results = true;
+        finder.need_to_refresh_results = true;
+        open_file_dialog_invalidate_file(path);
+        reload_from_disk(buffer_id);
+    }
 }
 
-reload_from_disk :: (buffer_id: s64, force := false, show_user_messages := false) -> success: bool {
+reload_from_disk :: (buffer_id: Buffer_Id, force := false, show_user_messages := false) -> success: bool {
     context.current_buffer_id = buffer_id;
     defer context.current_buffer_id = -1;
 
-    buffer := *open_buffers[buffer_id];
+    buffer := get_buffer(buffer_id);
     assert(buffer.has_file && buffer.file.full_path);
 
     path := buffer.file.full_path;
@@ -1579,6 +1770,15 @@ reload_from_disk :: (buffer_id: s64, force := false, show_user_messages := false
         }
         return false;
     }
+    file_watcher_ignore_pending_results(buffer.id);
+
+    // If we've successfully reloaded from disk then it's not deleted
+    if buffer.deleted {
+        buffer.deleted = false;
+        finder.need_to_refresh_results = true;
+        open_file_dialog_invalidate_buffer(buffer);
+    }
+
     if file_contents_str.count > MAX_BUFFER_SIZE || is_file_binary(file_contents_str) {
         free(file_contents_str);
         if show_user_messages then add_user_error("Couldn't reload file (binary or too large):\n%", path);
@@ -1588,13 +1788,20 @@ reload_from_disk :: (buffer_id: s64, force := false, show_user_messages := false
 
     bytes_removed := remove_crlf_in_place(*file_contents_str);
     file_hash := calculate_hash(cast([] u8) file_contents_str);
-    if buffer.meow_hash == file_hash && !force return true;
+
+    new_identity := get_file_identity(path);
+
+    lock(*buffer.metadata_lock);
+    remember_last_mod_info(buffer);
+    buffer.file_identity = new_identity;
+    unlock(*buffer.metadata_lock);
+
+    if buffer.hash == file_hash && !force return true;
 
     buffer_hash := calculate_hash(to_view(buffer.bytes));
-    has_local_changes := buffer.modified || buffer_hash != buffer.meow_hash;
-    buffer.meow_hash = file_hash;
-    buffer.deleted = false;
-    remember_last_mod_info(buffer);
+    has_local_changes := buffer.modified || buffer_hash != buffer.hash;
+    buffer.crlf = bytes_removed > 0;
+    buffer.hash = file_hash;
 
     if has_local_changes && buffer_hash != file_hash && !force {
         // Mark conflict
@@ -1605,42 +1812,60 @@ reload_from_disk :: (buffer_id: s64, force := false, show_user_messages := false
         buffer.crlf = bytes_removed > 0;
         buffer.modified = false;
         buffer.modified_on_disk = false;
-        if buffer.dirty rescan_for_lines(buffer);
-        cursor_positions := remember_cursor_positions(buffer_id, in = .all_editors);
-        replace_range(buffer, .{ 0, buffer.bytes.count }, file_contents_str);
-        restore_cursor_positions(buffer_id, cursor_positions);
-        refresh_all_editors_for_buffer(buffer_id, adjust_cursors = false);
-        return true;
+        apply_contents(buffer, file_contents_str);
     }
 
     refresh_all_editors_for_buffer(buffer_id);
     return true;
 }
 
-maybe_mark_buffer_as_deleted :: (path: string) {
-    lock(*open_buffers_lock);
-    defer unlock(*open_buffers_lock);
+apply_contents :: (buffer: *Buffer, new_contents: string) {
+    defer {
+        if buffer.dirty then rescan_for_lines(buffer);
+    }
 
-    found_buffer, buffer_id := table_find(*buffers_table, path);
-    if !found_buffer return;  // no buffer for this path
-    maybe_mark_buffer_as_deleted(buffer_id);
+    // Figure out common prefix and suffix to avoid replacing the whole contents on small changes
+    // TODO: we could do more involved diffs here someday, but even this is probably fine
+    old_contents := to_string(buffer.bytes);
+
+    start := 0;
+    old_end := old_contents.count;
+    new_end := new_contents.count;
+
+    while start < old_end && start < new_end && old_contents[start] == new_contents[start] {
+        start += 1;
+    }
+    if start == old_end && start == new_end return;
+
+    start = min(prev_utf8_char_boundary(xx old_contents, start), prev_utf8_char_boundary(xx new_contents, start));
+
+    while old_end > start && new_end > start && old_contents[old_end - 1] == new_contents[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    old_end = next_utf8_char_boundary(xx old_contents, old_end);
+    new_end = next_utf8_char_boundary(xx new_contents, new_end);
+
+    apply_buffer_edit_notifications(buffer.id);
+    remember_cursors_for_undo(buffer);
+
+    // Notify all editors
+    replace_range(buffer, .{ xx start, xx old_end }, slice(new_contents, start, new_end - start),, current_editor_id = -1, current_buffer_id = buffer.id);
 }
 
-maybe_mark_buffer_as_deleted :: (buffer_id: s64) {
-    buffer := *open_buffers[buffer_id];
-    if !buffer.has_file return;
-    if file_exists(buffer.file.full_path) return;  // no need to mark as deleted
+maybe_mark_buffer_as_deleted :: (buffer_id: Buffer_Id) {
+    buffer := get_buffer(buffer_id);
+    if !buffer.has_file || buffer.deleted return;
+    if !path_is_missing(buffer.file.full_path) return;  // no need to mark as deleted
 
+    buffer.time_when_deleted = frame_time64;
     buffer.deleted = true;
     finder.need_to_refresh_results = true;
-    open_file_dialog.should_refresh_entries = true;
+    open_file_dialog_invalidate_buffer(buffer);
 }
 
 free_buffer :: (using buffer: *Buffer) {
-    // We don't do it often so it's ok to be slow here
-    free(bytes);
-    free(line_starts);
-    free(tokens);
+    free_buffer_data(*buffer.data);
     array_free(jai_definitions.symbols);
     array_free(jai_definitions.scopes);
     array_free(jai_definitions.loads);
@@ -1649,16 +1874,30 @@ free_buffer :: (using buffer: *Buffer) {
 
     for * undos deinit(it);
     for * redos deinit(it);
+    for * edits deinit(it);
     free(undos);
     free(redos);
     free(edits);
     free(cursors);
-    free(settings);
+
+    destroy(*content_lock);
+    destroy(*metadata_lock);
+
+    extra = null;
+}
+
+free_buffer_data :: (using buffer_data: *Buffer_Data) {
+    free(bytes);
+    free(line_starts);
+    free(tokens);
+    for regions free(it.note);
+    free(regions);
 
     if has_file && file.full_path then free(file.full_path);
 
     free_buffer_extra(extra);
-    extra = null;
+
+    buffer_data.* = .{};
 }
 
 free_buffer_extra :: (extra: *Buffer.Extra) {
@@ -1666,6 +1905,7 @@ free_buffer_extra :: (extra: *Buffer.Extra) {
     if #complete extra.type == {
         case .focus_config;
             config_extra := cast(*Focus_Config_Extra) extra;
+            free(config_extra.active_theme);
             array_free(config_extra.parsed_colors);
     }
     free(extra);
@@ -1696,16 +1936,12 @@ get_range_as_string :: (buffer: Buffer, range: Offset_Range) -> string {
     return result;
 }
 
-init_buffer :: (using buffer: *Buffer) {
-    init(*content_lock);
-}
-
-get_unsaved_buffer_ids :: () -> [] s64 /* temp */ {
-    result: [..] s64;
+get_unsaved_buffer_ids :: () -> [] Buffer_Id /* temp */ {
+    result: [..] Buffer_Id;
     result.allocator = temp;
 
-    for buffer, buffer_id : open_buffers {
-        if is_unsaved(buffer) array_add(*result, buffer_id);
+    for buffer : open_buffers {
+        if is_unsaved(buffer) array_add(*result, buffer.id);
     }
 
     return result;
@@ -1724,14 +1960,7 @@ unsaved_buffers_exist :: () -> bool {
 is_unsaved :: (buffer: Buffer) -> bool {
     if buffer.readonly || buffer.internal return false;
     if buffer.modified return true;
-    return (buffer.dirty || buffer.was_dirty_during_frame) && buffer.meow_hash != calculate_hash(to_view(buffer.bytes));
-}
-
-remove_all_buffers :: () {
-    array_reset_keeping_memory(*most_recent_buffers);
-    deinit(*buffers_table);
-    for * open_buffers free_buffer(it);
-    bucket_array_reset(*open_buffers);
+    return (buffer.dirty || buffer.was_dirty_during_frame) && buffer.hash != calculate_hash(to_view(buffer.bytes));
 }
 
 manually_mark_range_as_token :: (buffer: *Buffer, range: Offset_Range, color: Color) {
@@ -1797,15 +2026,16 @@ get_supported_buffer_langs_lowercase :: () -> [] string /* intended to be run at
 
 #scope_file
 
-Tokenize_Function :: #type (buffer: *Buffer, start_offset: s64 = -1, count: s64 = -1) -> [] Buffer_Region /* temp */;
+Tokenize_Function :: #type (buffer: *Buffer_Data, start_offset: s64 = -1, count: s64 = -1) -> [] Buffer_Region /* temp */;
 
 add_edit_notification :: (buffer: *Buffer, offset: s64, old_count: s64, new_count: s64) {
     editor_id := context.current_editor_id;
     buffer_id := context.current_buffer_id;
 
-    if editor_id >= 0 {
-        editor := *open_editors[editor_id];
-        if buffer != *open_buffers[editor.buffer_id] || (buffer_id >= 0 && editor.buffer_id != buffer_id) {
+    has_editor := exists(editor_id);
+    if has_editor {
+        editor := get_editor(editor_id);
+        if buffer.id != editor.buffer_id || (exists(buffer_id) && editor.buffer_id != buffer_id) {
             log_error("Attempting to send an edit notification from a mismatching editor. Editor id: %, buffer id: %\n", editor_id, editor.buffer_id);
             return;
         }
@@ -1813,8 +2043,8 @@ add_edit_notification :: (buffer: *Buffer, offset: s64, old_count: s64, new_coun
     }
 
     notification := Buffer.Edit_Notification.{
-        buffer_id = cast(s32) buffer_id,
-        editor_id = cast(s32) editor_id,
+        buffer_id = buffer_id,
+        editor_id = editor_id,
         offset    = cast(s32) (offset + min(old_count, new_count)),
         delta     = cast(s32) (new_count - old_count),
     };
@@ -1824,8 +2054,8 @@ add_edit_notification :: (buffer: *Buffer, offset: s64, old_count: s64, new_coun
     }
     history_add_edit_notification_to_batch(notification);
 
-    if buffer.num_editors_open >= 2 {
-        // Notify other editors
+    num_editors_to_skip := ifx has_editor then 1 else 0;
+    if buffer_id == buffer.id && buffer.num_editors_open > num_editors_to_skip {
         add(*buffer_edit_notifications, notification);
     }
 }
@@ -1877,19 +2107,20 @@ clear_redos :: (using buffer: *Buffer) {
 }
 
 deinit :: (using edit_group: *Buffer.Edit_Group) {
-    for edit : edits {
-        using edit;
-        if #complete type == {
-            case .insert;  free(insert.new_bytes);
-            case .delete;  free(delete.old_bytes);
-            case .replace; free(replace.new_bytes);
-                           free(replace.old_bytes);
-            case .insert_char;  // nothing to free
-        }
-    }
+    for * edits  deinit(it);
     array_free(edits);
     array_free(cursors_before);
     array_free(cursors_after);
+}
+
+deinit :: (using edit: *Buffer.Edit) {
+    if #complete type == {
+        case .insert;  free(insert.new_bytes);
+        case .delete;  free(delete.old_bytes);
+        case .replace; free(replace.new_bytes);
+                       free(replace.old_bytes);
+        case .insert_char;  // nothing to free
+    }
 }
 
 #scope_export
@@ -1897,34 +2128,20 @@ deinit :: (using edit_group: *Buffer.Edit_Group) {
 buffer_edit_notifications: Array(Buffer.Edit_Notification);
 
 
-Buffer :: struct {
-    vim_marks: [26] Vim_Mark;
+Buffer_Data :: struct {
     bytes:       Array(u8);
-    line_starts: Array(s32);       // real offsets of newlines in the bytes array
+    line_starts: Array(s32);            // real offsets of newlines in the bytes array
     tokens:      Array(Token_Type);     // we assign a token to each byte (even for multi-byte chars).
-    regions:     Array(Buffer_Region); // for highlighting parts of buffer
-
-    // @Memory: all of these are allocated on the heap, which is not great, but it works fine right now.
-    // Eventually we'll want to revisit all this and make it not allocate as much.
-    undos: Array(Edit_Group);
-    redos: Array(Edit_Group);
-    edits: Array(Edit);  // current edits, not in a group yet
-
-    cursors: Array(Cursor);  // cursor state before any current edits were made
-
-    settings: *Settings;  // a pointer to buffer-specific settings. Null means use global settings
-
-    content_lock: Mutex;  // must hold while modifying content (or reading in a non-main thread)
-    content_revision: u64;
-    jai_definitions: Jai_Definition_Index;
-    c_definitions: C_Definition_Index;
+    regions:     Array(Buffer_Region);  // for highlighting parts of buffer
 
     file: File_Info;
+    file_identity: File_Identity;
+    time_when_deleted: float64;  // for detecting moves
 
-    meow_hash: u64;
+    hash: u64;
     last_edit_time: float64;  // for creating new edit groups
 
-    mod_info: Mod_Info;  // for detecting whether a file has changed
+    mod_info: Buffer.Mod_Info;  // for detecting whether a file has changed
 
     // TODO: put into enum_flags
     has_file               := false;  // a buffer might not have a corresponding file
@@ -1940,7 +2157,7 @@ Buffer :: struct {
     error_when_saving      := false;
     crlf                   := false;
 
-    lang: Lang = .Plain_Text;
+    lang: Buffer.Lang = .Plain_Text;
 
     indentation: struct {
         type: Indentation = .spaces;
@@ -1948,12 +2165,36 @@ Buffer :: struct {
         was_manually_set := false;
     }
 
-    num_times_opened: u8;
-    num_editors_open: u8;
-
     // A pointer to arbitrary buffer information.
     // Would be nice to be able to avoid using it if another way of attaching info to buffers is better. We'll see what the use patterns are.
-    extra: *Extra = null;
+    extra: *Buffer.Extra = null;
+}
+
+Buffer :: struct {
+    id: Buffer_Id = -1;
+
+    using #as data: Buffer_Data;
+
+    // @Memory: all of these are allocated on the heap, which is not great, but it works fine right now.
+    // Eventually we'll want to revisit all this and make it not allocate as much.
+    undos: Array(Edit_Group);
+    redos: Array(Edit_Group);
+    edits: Array(Edit);  // current edits, not in a group yet
+
+    cursors: Array(Cursor);  // cursor state before any current edits were made
+
+    // Do not acquire content_lock while holding metadata_lock
+    metadata_lock: Mutex;
+    settings_revision: u64;
+
+    content_lock: Mutex;  // must hold while modifying content (or reading in a non-main thread)
+    content_revision: u64;
+    vim_marks: [26] Vim_Mark;
+    jai_definitions: Jai_Definition_Index;
+    c_definitions: C_Definition_Index;
+
+    num_times_opened: u8;
+    num_editors_open: u8;
 
     Extra :: struct {
         type: Extra_Type;
@@ -1962,8 +2203,8 @@ Buffer :: struct {
     Extra_Type :: enum { focus_config; }
 
     Mod_Info :: struct {
-        last_modtime: Apollo_Time;
-        last_size:    s32;
+        last_modtime: s64;
+        last_size:    s64;
     }
 
     Edit_Group :: struct {
@@ -2000,8 +2241,8 @@ Buffer :: struct {
     // This is used to notify other editors for a buffer about edits.
     // This field set represents inserts, replaces and deletes in a uniform way
     Edit_Notification :: struct {
-        buffer_id: s32;
-        editor_id: s32;
+        buffer_id: Buffer_Id;
+        editor_id: Editor_Id;
         offset:    s32;
         delta:     s32;
     }
@@ -2054,6 +2295,7 @@ Focus_Config_Extra :: struct {
     using #as base: Buffer.Extra;
     base.type = .focus_config;
 
+    active_theme: string;
     parsed_colors: [] Parsed_Color;
     colors_section_start := -1;
     colors_section_end   := -1;

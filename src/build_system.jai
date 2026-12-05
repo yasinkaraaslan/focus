@@ -1,13 +1,43 @@
+Build_Variable :: enum {
+    FILE;
+    FILE_DIR;
+    FILE_NAME;
+    FILE_NAME_NO_EXTENSION;
+    FILE_LINE;
+    FILE_COLUMN;
+
+    PROJECT_CONFIG_DIR;
+
+    // Resolve these after the file and project variables in the working directories.
+    BUILD_WORKING_DIR;
+    RUN_WORKING_DIR;
+}
+
+BUILD_VARIABLE_NAMES :: #run -> [] string {
+    names: [..] string;
+
+    for type_info(Build_Variable).names {
+        array_add(*names, join("%", it, "%"));
+    }
+
+    return names;
+}
+
+build_variable_is_command_only :: inline (variable: Build_Variable) -> bool {
+    // Working directory references in paths could introduce circular dependencies.
+    return variable == .BUILD_WORKING_DIR || variable == .RUN_WORKING_DIR;
+}
+
 init_build_system :: () {
     assert(build_buffer_id < 0 && build_editor_id < 0, "Build system already initialised");
 
     build_buffer_id = create_an_empty_buffer();
     build_editor_id = find_or_create_editor(build_buffer_id);
-    editor, buffer := *open_editors[build_editor_id], *open_buffers[build_buffer_id];
+    editor, buffer := get_editor(build_editor_id), get_buffer(build_buffer_id);
     buffer.readonly = true;
     buffer.internal = true;
-    buffer.lang = .Focus_Build_Panel;
-    if config.settings.build_panel_line_wrap_always_on then editor.line_wrap = .on; else editor.line_wrap = .off;
+    set_buffer_language(buffer, .Focus_Build_Panel);
+    if context.config.settings.build_panel_line_wrap_always_on then editor.line_wrap = .on; else editor.line_wrap = .off;
 
     commands_refresh_after_config_change();
 
@@ -133,7 +163,7 @@ build_kill_running_command :: () {
 build_system_update :: () {
     assert(build_buffer_id >= 0 && build_editor_id >= 0, "Build system is not initialized");
 
-    buffer := *open_buffers[build_buffer_id];
+    buffer := get_buffer(build_buffer_id);
     // Print to build output panel, if we have anything to print
     {
         lock(*build_mutex);
@@ -259,7 +289,7 @@ hide_build_panel :: () {
     build_panel_is_shown = false;
 }
 
-is_build_panel :: inline (editor_id: s64) -> bool {
+is_build_panel :: inline (editor_id: Editor_Id) -> bool {
     return editor_id == build_editor_id;
 }
 
@@ -282,7 +312,7 @@ action_toggle_build_panel_focus :: () {
 }
 
 build_panel_toggle_height :: () {
-    target := ifx build_panel_is_expanded then config.settings.build_panel_height_percent / 100.0 else 1.0;
+    target := ifx build_panel_is_expanded then context.config.settings.build_panel_height_percent / 100.0 else 1.0;
     target = clamp(target, 0.1, 1.0);
 
     start_animation(*build_panel_height_anim, build_panel_height, target);
@@ -301,7 +331,7 @@ build_panel_set_width :: (width: float) {
 }
 
 build_panel_get_position :: () -> Build_Panel_Position {
-    if config.settings.build_panel_stays_in_one_place return .right;
+    if context.config.settings.build_panel_stays_in_one_place return .right;
 
     // Get the center of the active pane
     leaf_pane_rects := gather_leaf_pane_rects();
@@ -339,14 +369,14 @@ get_error_id_under_cursor :: (cursor: Cursor) -> error_id: s64 {
     return -1;
 }
 
-build_panel_get_editor_id :: inline () -> s64 {
+build_panel_get_editor_id :: inline () -> Editor_Id {
     assert(build_editor_id >= 0);
     return build_editor_id;
 }
 
 build_panel_set_line_wrap :: (enable: bool) {
-    if build_editor_id < 0 return;
-    editor := *open_editors[build_editor_id];
+    found, editor := find_editor(build_editor_id);
+    if !found return;
     if  enable && editor.line_wrap == .off then editor.line_wrap = .to_enable;
     if !enable && editor.line_wrap == .on  then editor.line_wrap = .to_disable;
 }
@@ -379,8 +409,8 @@ build_panel_height_anim: Tween_Animation(float);
 get_build_editor_and_buffer :: () -> *Editor, *Buffer {
     assert(build_buffer_id >= 0 && build_editor_id >= 0);
 
-    buffer := *open_buffers[build_buffer_id];
-    editor := *open_editors[build_editor_id];
+    editor := get_editor(build_editor_id);
+    buffer := get_buffer(build_buffer_id);
 
     return editor, buffer;
 }
@@ -468,7 +498,6 @@ print_to_output_panel_from_main_thread :: (s: string, mark_as: Buffer_Region.Kin
     if buffer.bytes.count > MAX_BUILD_OUTPUT_BUFFER_SIZE {
         bytes_to_forget := cast(s32) (buffer.bytes.count - MAX_BUILD_OUTPUT_BUFFER_SIZE);
         bytes_to_forget = to_valid_utf8_char_offset(buffer.bytes, bytes_to_forget);  // don't cut utf8 chars in the middle
-        assert(bytes_to_forget >= 0, "Error when trying to forget bytes in the build output. This is a bug.");
 
         lock(*buffer.content_lock);
         resize(*buffer.tokens, buffer.bytes.count);  // resize first before we delete
@@ -503,69 +532,56 @@ substitute_variables :: (using work: *Build_Thread_Work) {
         cursor_coords = offset_to_real_coords(buffer, main_cursor.pos);
     }
 
-    file_vars_are_used := false;
-    file_vars := string.["%FILE%", "%FILE_DIR%", "%FILE_NAME%", "%FILE_NAME_NO_EXTENSION%", "%FILE_LINE%", "%FILE_COLUMN%"];
-    for file_vars {
-        if contains(build_command, it) || contains(run_command, it) || contains(build_working_dir, it) || contains(run_working_dir, it) {
-            file_vars_are_used = true;
-            break;
+    file_dir, file_name_no_extension, _, file_name := path_decomp(file);
+    file_dir = trim_right(file_dir, "/");
+    file_line := sprint("%", cursor_coords.line + 1);
+    file_column := sprint("%", cursor_coords.col + 1);
+
+    warned_about_file := false;
+
+    for name, index: BUILD_VARIABLE_NAMES {
+        variable := cast(Build_Variable) index;
+        command_only := build_variable_is_command_only(variable);
+
+        used := contains(build_command, name) || contains(run_command, name);
+        if !command_only {
+            used = used || contains(build_working_dir, name) || contains(run_working_dir, name);
         }
-    }
-    if file_vars_are_used {
-        if !file then add_user_warning("Couldn't determine the current file, but variables like \%FILE\% are used in the command", dismiss_in_seconds = 10);
+        if !used continue;
 
-        file_dir, file_name_no_extension, _, file_name := path_decomp(file);
-        file_dir = trim_right(file_dir, "/");
-        file_line := sprint("%", cursor_coords.line + 1);
-        file_column := sprint("%", cursor_coords.col + 1);
-
-        build_working_dir = replace(build_working_dir, "%FILE%",                   file);
-        build_working_dir = replace(build_working_dir, "%FILE_DIR%",               file_dir);
-        build_working_dir = replace(build_working_dir, "%FILE_NAME%",              file_name);
-        build_working_dir = replace(build_working_dir, "%FILE_NAME_NO_EXTENSION%", file_name_no_extension);
-        build_working_dir = replace(build_working_dir, "%FILE_LINE%",              file_line);
-        build_working_dir = replace(build_working_dir, "%FILE_COLUMN%",            file_column);
-
-        run_working_dir   = replace(run_working_dir,   "%FILE%",                   file);
-        run_working_dir   = replace(run_working_dir,   "%FILE_DIR%",               file_dir);
-        run_working_dir   = replace(run_working_dir,   "%FILE_NAME%",              file_name);
-        run_working_dir   = replace(run_working_dir,   "%FILE_NAME_NO_EXTENSION%", file_name_no_extension);
-        run_working_dir   = replace(run_working_dir,   "%FILE_LINE%",              file_line);
-        run_working_dir   = replace(run_working_dir,   "%FILE_COLUMN%",            file_column);
-
-        build_command     = replace(build_command,     "%FILE%",                   file);
-        build_command     = replace(build_command,     "%FILE_DIR%",               file_dir);
-        build_command     = replace(build_command,     "%FILE_NAME%",              file_name);
-        build_command     = replace(build_command,     "%FILE_NAME_NO_EXTENSION%", file_name_no_extension);
-        build_command     = replace(build_command,     "%FILE_LINE%",              file_line);
-        build_command     = replace(build_command,     "%FILE_COLUMN%",            file_column);
-
-        run_command       = replace(run_command,       "%FILE%",                   file);
-        run_command       = replace(run_command,       "%FILE_DIR%",               file_dir);
-        run_command       = replace(run_command,       "%FILE_NAME%",              file_name);
-        run_command       = replace(run_command,       "%FILE_NAME_NO_EXTENSION%", file_name_no_extension);
-        run_command       = replace(run_command,       "%FILE_LINE%",              file_line);
-        run_command       = replace(run_command,       "%FILE_COLUMN%",            file_column);
-    }
-
-    // Replace %PROJECT_CONFIG_DIR% if used
-    if contains(build_command, "%PROJECT_CONFIG_DIR%") || contains(run_command, "%PROJECT_CONFIG_DIR%") || contains(build_working_dir, "%PROJECT_CONFIG_DIR%") || contains(run_working_dir, "%PROJECT_CONFIG_DIR%") {
-        project_dir := get_current_project_dir();
-        if project_dir {
-            build_working_dir = replace(build_working_dir, "%PROJECT_CONFIG_DIR%", project_dir);
-            run_working_dir   = replace(run_working_dir,   "%PROJECT_CONFIG_DIR%", project_dir);
-            build_command     = replace(build_command,     "%PROJECT_CONFIG_DIR%", project_dir);
-            run_command       = replace(run_command,       "%PROJECT_CONFIG_DIR%", project_dir);
-        } else {
-            add_user_warning("Variable '%PROJECT_CONFIG_DIR%' is used in the build command, but there is no active project", dismiss_in_seconds = 10);
+        if !file && !warned_about_file && !command_only && variable != .PROJECT_CONFIG_DIR {
+            add_user_warning("Couldn't determine the current file, but variables like \%FILE\% are used in the command", dismiss_in_seconds = 10);
+            warned_about_file = true;
         }
+
+        value: string;
+        if #complete variable == {
+            case .FILE;                   value = file;
+            case .FILE_DIR;               value = file_dir;
+            case .FILE_NAME;              value = file_name;
+            case .FILE_NAME_NO_EXTENSION; value = file_name_no_extension;
+            case .FILE_LINE;              value = file_line;
+            case .FILE_COLUMN;            value = file_column;
+
+            case .PROJECT_CONFIG_DIR;
+                value = get_current_project_dir();
+                if !value {
+                    add_user_warning("Variable '%PROJECT_CONFIG_DIR%' is used in the build command, but there is no active project", dismiss_in_seconds = 10);
+                    continue;
+                }
+
+            case .BUILD_WORKING_DIR; value = build_working_dir;
+            case .RUN_WORKING_DIR;   value = run_working_dir;
+        }
+
+        if !command_only {
+            build_working_dir = replace(build_working_dir, name, value);
+            run_working_dir   = replace(run_working_dir,   name, value);
+        }
+
+        build_command = replace(build_command, name, value);
+        run_command   = replace(run_command,   name, value);
     }
-
-    build_command = replace(build_command, "%BUILD_WORKING_DIR%", build_working_dir);
-    build_command = replace(build_command, "%RUN_WORKING_DIR%",   run_working_dir);
-
-    run_command   = replace(run_command,   "%BUILD_WORKING_DIR%", build_working_dir);
-    run_command   = replace(run_command,   "%RUN_WORKING_DIR%",   run_working_dir);
 }
 
 is_common_windows_shell_command :: (command: string) -> bool {
@@ -805,8 +821,8 @@ go_to_current_build_error :: (placement: Editor_Placement = .in_place, show_erro
 
 thread_group: Thread_Group;
 
-build_buffer_id := -1;
-build_editor_id := -1;
+build_buffer_id: Buffer_Id = -1;
+build_editor_id: Editor_Id = -1;
 
 build_panel_is_expanded := false;
 

@@ -72,6 +72,7 @@ save_current_buffer_on_build:                       false
 
 color_preview_popup:                                enabled  # options: enabled, minimized, disabled
 search_is_case_sensitive_when_uppercase_present:    true
+search_max_results:                                 4000  # maximum number of workspace search results
 
 detect_indentation:                                 true
 indent_using:                                       spaces
@@ -203,8 +204,8 @@ Cmd-Opt-Minus                   cursor_go_back
 Cmd-Opt-Plus                    cursor_go_forward
 F12                             go_to_definition
 
-Cmd-Shift-Minus                 go_to_previous_buffer
-Cmd-Shift-Plus                  go_to_next_buffer
+Ctrl-PageUp                     go_to_previous_buffer
+Ctrl-PageDown                   go_to_next_buffer
 
 Cmd-/                           toggle_comment
 Cmd-L                           select_line
@@ -222,11 +223,11 @@ Cmd-Shift-C                     move_cursor_to_viewport_center
 Opt-Shift-I                     add_cursors_to_line_ends
 Opt-Shift-Ctrl-I                add_cursors_to_line_starts
 
-Enter                           break_line
+{Shift}-Enter                   break_line
 Cmd-Enter                       new_line_below_without_breaking
 Cmd-Shift-Enter                 new_line_above_without_breaking
 
-NumpadEnter                     break_line
+{Shift}-NumpadEnter             break_line
 Cmd-NumpadEnter                 new_line_below_without_breaking
 Cmd-Shift-NumpadEnter           new_line_above_without_breaking
 
@@ -285,9 +286,9 @@ Cmd-Opt-R                       toggle_regex_search
 
 Cmd-Shift-P                     show_commands
 
-Cmd-F                           search_in_buffer
-Cmd-Opt-F                       search_in_buffer_dropdown_mode
-Cmd-Shift-F                     search_in_project
+Cmd-F                           search_in_buffer_dropdown_mode
+Cmd-Opt-F                       search_in_buffer
+Cmd-Shift-F                     search_in_workspace
 
 Cmd-Opt-P                       switch_to_project
 
@@ -325,7 +326,7 @@ Escape                          escape  # combines close_dialog and remove_addit
 
 Cmd-Shift-L                     toggle_expand
 
-Cmd-B                           toggle_build_panel
+Cmd-B                           build_toggle_build_panel
 Ctrl-`                          open_in_terminal
 
 Enter                           open_entry
@@ -393,10 +394,10 @@ Shift-Tab                       focus_previous_ui_element
 {Shift}-Ctrl-Backspace          delete_left_through_word
 {Shift}-Ctrl-Delete             delete_right_through_word
 
-Cmd-Plus                        increase_font_size
-Cmd-Minus                       decrease_font_size
-Cmd-0                           reset_font_size_to_default
-Cmd-MouseMiddle                 reset_font_size_to_default
+Cmd-Plus                        zoom_in
+Cmd-Minus                       zoom_out
+Cmd-0                           reset_zoom
+Cmd-MouseMiddle                 reset_zoom
 
 F8                              go_to_next_build_error
 Cmd-F8                          go_to_next_build_error_in_side_pane
@@ -530,3 +531,8 @@ code_comment_highlight2:                FF0000FF
 code_comment_highlight3:                E0AD82FF
 code_comment_highlight4:                D699B5FF
 
+code_addition:                          33B333FF
+code_deletion:                          E64D4DFF
+
+region_addition:                        2260224C
+region_deletion:                        7722224C

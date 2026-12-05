@@ -1,5 +1,5 @@
-#add_context current_editor_id := -1;  // used in edit notifications
-#add_context current_buffer_id := -1;  // used in edit notifications when there's no editor set
+#add_context current_editor_id: Editor_Id = -1;  // used in edit notifications
+#add_context current_buffer_id: Buffer_Id = -1;  // used in edit notifications when there's no editor set
 
 editors_handle_event :: (event: Input.Event) -> handled: bool {
     editor, buffer := get_active_editor_and_buffer();
@@ -12,7 +12,7 @@ editors_handle_event :: (event: Input.Event) -> handled: bool {
                 if active_hold_actions && !is_hold_action(action) return true;  // don't execute any non-hold actions while hold actions are active
 
                 editor, buffer := get_active_editor_and_buffer();
-                if editor && config.settings.vim_mode && editor.vim.mode == .Insert && !editor.search_bar.active {
+                if editor && context.config.settings.vim_mode && editor.vim.mode == .Insert && !editor.search_bar.active {
                     if action != cast(Action_Editors) INVALID_KEYMAP_ACTION then vim_repeat_insert_action(editor, action);
                 }
                 return active_editor_handle_event(editor, buffer, event, action);
@@ -35,7 +35,7 @@ editors_handle_event :: (event: Input.Event) -> handled: bool {
             }
 
         case .TEXT_INPUT;
-            if config.settings.hide_mouse_when_typing platform_show_cursor(false);
+            if context.config.settings.hide_mouse_when_typing platform_show_cursor(false);
             if !key_sequence_input_in_progress() {
                 active_editor_type_char(event.utf32);
                 return true;
@@ -161,14 +161,14 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
 
 
             // Actions which close the search bar
-            case .choose_language;                  close_search_bar(editor);
+            case .choose_language_syntax;           close_search_bar(editor);
             case .go_to_definition;                 close_search_bar(editor);
 
             // Actions which don't close the search bar
-            case .indentation_detect_from_buffer_contents;
-            case .indentation_use_defaults_for_buffer;
-            case .indentation_convert_to_tabs_for_buffer;
-            case .indentation_convert_to_spaces_for_buffer;
+            case .indentation_detect_from_file_contents;
+            case .indentation_use_defaults_for_file;
+            case .indentation_convert_file_indentation_to_tabs;
+            case .indentation_convert_file_indentation_to_spaces;
 
             // If none of these actions match, don't propagate
             case;                                   return false;
@@ -185,7 +185,7 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
     // We always want to put some actions in a separate edit group (e.g. block indent)
     new_group := false;
     for cursor : editor.cursors { if new_edit_group_required_for_action(action, cursor) { new_group = true; break; } }
-    if new_group || (to_float64_seconds(frame_time) - buffer.last_edit_time) >= EDIT_GROUP_TIMEOUT then new_edit_group(buffer, editor);  // do it before action
+    if new_group || is_a_move_action(action) || (to_float64_seconds(frame_time) - buffer.last_edit_time) >= EDIT_GROUP_TIMEOUT then new_edit_group(buffer, editor);  // do it before action
 
     // Some commands build temporary selections before calling this action.
     // In that case undo should remember the cursors from before the selection.
@@ -220,9 +220,10 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
         case .save_as;                          defer_action_save_as(editor.buffer_id);
         case .open_file_directory;              action_open_file_directory(editor.buffer_id);
         case .open_file_directory_in_terminal;  action_open_file_directory_in_terminal(editor.buffer_id);
-        case .move_current_file;                defer_action_move  (editor.buffer_id);
+        case .move_current_file;                #through;
+        case .rename_current_file;              defer_action_move  (editor.buffer_id);
         case .delete_current_file;              defer_action_delete(editor.buffer_id);
-        case .reload_from_disk;                 action_reload_from_disk(editor.buffer_id);
+        case .reload_file_from_disk;                 action_reload_from_disk(editor.buffer_id);
 
         case .duplicate_editor;                 action_duplicate_editor(.on_the_side);
         case .duplicate_editor_left;            action_duplicate_editor(.left);
@@ -250,9 +251,9 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
         case .move_selection_to_next_word;                 move_selection_to_next_word(editor, buffer);                 keep_selection = true;
 
         case .toggle_line_wrap;                 action_toggle_line_wrap(editor);
-        case .toggle_line_numbers;              action_toggle_line_numbers();
+        case .toggle_line_numbers;              action_toggle_line_numbers(buffer);
         case .toggle_pane_numbers;              action_toggle_pane_numbers();
-        case .toggle_indent_guides;             action_toggle_indent_guides();
+        case .toggle_indent_guides;             action_toggle_indent_guides(buffer);
 
         case .copy_current_line_info;           action_copy_current_line_info           (editor, buffer);
         case .copy_current_file_path;           action_copy_current_file_path           (editor. buffer_id);
@@ -266,17 +267,17 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
         case .create_cursor_above;              action_create_cursor                    (editor, buffer, .above);   keep_selection = true;
         case .create_cursor_below;              action_create_cursor                    (editor, buffer, .below);   keep_selection = true;
         case .create_cursors_around;            create_cursors_around                   (editor, buffer);           keep_selection = true;
-        case .strip_trailing_whitespace;        strip_trailing_whitespace               (buffer, editor.buffer_id); keep_selection = true;
+        case .strip_trailing_whitespace;        strip_trailing_whitespace               (buffer); keep_selection = true;
 
-        case .choose_language;                  show_dialog                             (*language_dialog);
+        case .choose_language_syntax;                  show_dialog                             (*language_dialog);
 
-        case .convert_buffer_to_crlf;           action_convert_buffer_to_crlf           (buffer);
-        case .convert_buffer_to_lf;             action_convert_buffer_to_lf             (buffer);
+        case .line_endings_convert_buffer_to_crlf;           action_convert_buffer_to_crlf           (buffer);
+        case .line_endings_convert_buffer_to_lf;             action_convert_buffer_to_lf             (buffer);
 
-        case .indentation_detect_from_buffer_contents;  indentation_detect_from_buffer_contents (buffer);
-        case .indentation_use_defaults_for_buffer;      indentation_use_defaults_for_buffer     (buffer);
-        case .indentation_convert_to_tabs_for_buffer;   indentation_convert_to_tabs_for_buffer  (buffer, editor.buffer_id);
-        case .indentation_convert_to_spaces_for_buffer; indentation_convert_to_spaces_for_buffer(buffer, editor.buffer_id);
+        case .indentation_detect_from_file_contents;  indentation_detect_from_buffer_contents (buffer);
+        case .indentation_use_defaults_for_file;      indentation_use_defaults_for_buffer     (buffer);
+        case .indentation_convert_file_indentation_to_tabs;   indentation_convert_to_tabs_for_buffer  (buffer);
+        case .indentation_convert_file_indentation_to_spaces; indentation_convert_to_spaces_for_buffer(buffer);
 
         // Actions that do something per cursor
         case .move_left;                         move_cursors_left                   (editor, buffer, by = .by_character,           shift_pressed);
@@ -393,7 +394,7 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
     }
     organise_cursors(editor);  // sort and maybe merge overlapping cursors
 
-    if config.settings.vim_mode && editor.vim.mode != .Insert {
+    if context.config.settings.vim_mode && editor.vim.mode != .Insert {
         if action == .select_word_or_create_another_cursor ||
            action == .select_all_occurrences ||
            action == .revert_select_word_or_create_another_cursor ||
@@ -418,7 +419,7 @@ active_editor_type_char :: (char: u32) {
     context.current_editor_id = get_active_editor_id();
     defer context.current_editor_id = -1;
 
-    if config.settings.vim_mode then vim_repeat_record(editor, .{kind = .Text, char = char});
+    if context.config.settings.vim_mode then vim_repeat_record(editor, .{kind = .Text, char = char});
 
     if editor.search_bar.active {
         text_input_type_char(*editor.search_bar.input, char);
@@ -433,10 +434,10 @@ active_editor_type_char :: (char: u32) {
 
     utf8_char := convert_utf32_to_utf8(char);
 
-    new_group := false;  // we always want to remember cursor state when a selection is replaced with anything
-    for editor.cursors { if has_selection(it) { new_group = true; break; } }
+    has_any_selection := false;
+    for editor.cursors { if has_selection(it) { has_any_selection = true; break; } }
 
-    if new_group || (to_float64_seconds(frame_time) - buffer.last_edit_time) >= EDIT_GROUP_TIMEOUT {
+    if has_any_selection || (to_float64_seconds(frame_time) - buffer.last_edit_time) >= EDIT_GROUP_TIMEOUT {
         new_edit_group(buffer, editor);
     }
 
@@ -489,12 +490,12 @@ active_editor_type_char :: (char: u32) {
     }
 
     rescan_for_lines(buffer);
-    if config.settings.auto_indent_closing_brackets && (char == #char "}" || char == #char ")" || char == #char "]") {
+    if buffer_settings.auto_indent_closing_brackets && (char == #char "}" || char == #char ")" || char == #char "]") {
         auto_indent_closing_brackets(editor, buffer, char);
         if buffer.dirty then rescan_for_lines(buffer);
     }
 
-    if new_group then new_edit_group(buffer, editor);  // make sure selection operations have a dedicated group
+    if should_surround_selection then new_edit_group(buffer, editor);
 
     if line_wrap_is_active(editor) then rescan_for_wrapped_lines(editor, buffer);
 
@@ -569,22 +570,16 @@ auto_indent_closing_brackets :: (editor: *Editor, buffer: *Buffer, closing_char:
     }
 }
 
-maybe_deactivate_lingering_actions :: () {
+maybe_deactivate_lingering_actions :: (held_modifiers: Mods) {
     for active_lingering_actions {
-        all_modifier_keys_released := (
-            (!it.modifier_keys.ctrl_pressed     || !ctrl_pressed()     ) &&
-            (!it.modifier_keys.shift_pressed    || !shift_pressed()    ) &&
-            (!it.modifier_keys.alt_pressed      || !alt_pressed()      ) &&
-            (!it.modifier_keys.cmd_meta_pressed || !cmd_meta_pressed() )
-        );
-        if all_modifier_keys_released {
+        if (it.modifier_keys.packed & held_modifiers.packed) == 0 {
             deactivate_lingering_action(it);
             remove it;
         }
     }
 }
 
-get_active_editor_id :: () -> s64 {
+get_active_editor_id :: () -> Editor_Id {
     if active_global_widget == {
         case .editors;      return get_visible_editor_id(editors.active_pane);
         case .build_panel;  return build_panel_get_editor_id();
@@ -592,6 +587,7 @@ get_active_editor_id :: () -> s64 {
     return -1;
 }
 
+// TODO: rename to find_... for consistency with other functions
 get_active_editor_and_buffer :: () -> *Editor, *Buffer {
     editor_id := get_active_editor_id();
     if editor_id < 0 return null, null;
@@ -612,46 +608,52 @@ get_visible_editor_and_buffer :: () -> *Editor, *Buffer {
     return editor, buffer;
 }
 
-get_editor_and_buffer :: inline (editor_id: s64) -> *Editor, *Buffer {
-    editor := *open_editors[editor_id];
-    buffer := *open_buffers[editor.buffer_id];
-    return editor, buffer;
-}
+apply_buffer_edit_notifications :: (buffer_id: Buffer_Id) {
+    if is_empty(buffer_edit_notifications) return;
 
-refresh_all_editors_for_buffer :: (buffer_id: s64, adjust_cursors := true) {
-    buffer := *open_buffers[buffer_id];
-
-    for * editor, editor_id : open_editors {
+    for * editor : open_editors {
         if editor.buffer_id != buffer_id continue;
 
-        if editor.line_wrap == .on then rescan_for_wrapped_lines(editor, buffer);
-
-        // Adjust cursors and viewport.
         // When edits are made in another editor for the same buffer, this editor's cursors
         // need to be adjusted. The viewport glue point also needs to move.
         for edit : buffer_edit_notifications {
             if edit.buffer_id != buffer_id continue;  // this is a notification for a different buffer
-            if edit.editor_id == editor_id continue;  // this editor's cursors have already moved
+            if edit.editor_id == editor.id continue;  // this editor's cursors have already moved
 
             // Adjust viewport
             using editor.viewport.glue_point;
             if buffer_pos >= edit.offset then buffer_pos = max(buffer_pos + edit.delta, edit.offset);
 
-            if !adjust_cursors continue;
             for * cursor : editor.cursors {
                 if cursor.pos >= edit.offset then cursor.pos = max(cursor.pos + edit.delta, edit.offset);
                 if cursor.sel >= edit.offset then cursor.sel = max(cursor.sel + edit.delta, edit.offset);
             }
         }
+    }
+
+    // Keep pending edits for other buffers in the order they occurred
+    remaining: s32;
+    for buffer_edit_notifications {
+        if it.buffer_id == buffer_id continue;
+        buffer_edit_notifications[remaining] = it;
+        remaining += 1;
+    }
+    buffer_edit_notifications.count = remaining;
+}
+
+refresh_all_editors_for_buffer :: (buffer_id: Buffer_Id) {
+    apply_buffer_edit_notifications(buffer_id);
+
+    buffer := get_buffer(buffer_id);
+
+    for * editor : open_editors {
+        if editor.buffer_id != buffer_id continue;
+
+        if editor.line_wrap == .on then rescan_for_wrapped_lines(editor, buffer);
         organise_cursors(editor);
 
         editor.refresh_selection = true;
         if !is_empty(editor.search_bar.results) then search_and_update_results(editor, buffer);
-    }
-
-    // Clear applied notifications
-    for buffer_edit_notifications {
-        if it.buffer_id == buffer_id remove it;
     }
 }
 
@@ -698,7 +700,7 @@ editors_open_file_in_pane :: (path: string, pane: *Editor_Pane, line := -1) -> s
 
 #scope_file
 
-_open_buffer_from_relative_path :: (path: string) -> buffer_id: s64 {
+_open_buffer_from_relative_path :: (path: string) -> buffer_id: Buffer_Id {
     full_path, success := get_absolute_path(path,, temp);
     path_overwrite_separators(full_path, separator = #char "/");
     if !file_exists(full_path) || !success {
@@ -776,31 +778,37 @@ _maybe_create_global_config_buffer :: () {
     if global_config_buffer_id >= 0 return;
 
     global_config_buffer_id = create_an_empty_buffer();
-    buffer := *open_buffers[global_config_buffer_id];
+    buffer := get_buffer(global_config_buffer_id);
     replace_range_raw(buffer, 0, xx buffer.bytes.count, DEFAULT_CONFIG_FILE_DATA);
-    buffer.meow_hash = calculate_hash(to_view(buffer.bytes));
+    buffer.hash = calculate_hash(to_view(buffer.bytes));
     buffer.readonly = true;
     buffer.internal = true;
+    lock(*buffer.metadata_lock);
     buffer.lang = .Focus_Config;
     buffer.file.name = "Default Focus Config";
     buffer.file.icon = .gear;
+    buffer.settings_revision += 1;
+    unlock(*buffer.metadata_lock);
     rescan_for_lines(buffer);
 }
 
 _create_or_update_global_troubleshooting_buffer :: () {
     if global_troubleshooting_buffer_id < 0 {
         global_troubleshooting_buffer_id = create_an_empty_buffer();
-        buffer := *open_buffers[global_troubleshooting_buffer_id];
+        buffer := get_buffer(global_troubleshooting_buffer_id);
         buffer.readonly = true;
         buffer.internal = true;
+        lock(*buffer.metadata_lock);
         buffer.lang = .Plain_Text;
         buffer.file.name = "Troubleshooting Info";
         buffer.file.icon = .debug;
-        buffer.has_file = true;
+        buffer.has_file = true;  // TODO: remove this hack because has_file suggests it has a real file
+        buffer.settings_revision += 1;
+        unlock(*buffer.metadata_lock);
     }
-    buffer := *open_buffers[global_troubleshooting_buffer_id];
+    buffer := get_buffer(global_troubleshooting_buffer_id);
     replace_range_raw(buffer, 0, xx buffer.bytes.count, platform_get_troubleshooting_info());
-    buffer.meow_hash = calculate_hash(to_view(buffer.bytes));
+    buffer.hash = calculate_hash(to_view(buffer.bytes));
     rescan_for_lines(buffer);
 }
 
@@ -820,7 +828,7 @@ editors_create_new_file :: (pane: *Editor_Pane) {
     editors_open_buffer_in_pane(buffer_id, pane);
 }
 
-editors_open_buffer :: (buffer_id: s64, placement: Editor_Placement = .in_place) {
+editors_open_buffer :: (buffer_id: Buffer_Id, placement: Editor_Placement = .in_place) {
     if build_panel_is_active() then build_panel_lose_focus();
 
     active_pane := editors.active_pane;
@@ -839,23 +847,23 @@ editors_open_buffer :: (buffer_id: s64, placement: Editor_Placement = .in_place)
 
     editors_open_buffer_in_pane(buffer_id, target_pane);
 
-    buffer := *open_buffers[buffer_id];
-    if buffer.num_times_opened < 255 then buffer.num_times_opened += 1;
-
     maybe_mark_buffer_as_deleted(buffer_id);  // check in case we missed that it's deleted
     session_notify_modified_buffer(buffer_id);
     cursors_start_blinking();
 }
 
-editors_open_buffer_in_pane :: (buffer_id: s64, target_pane: *Editor_Pane) -> editor_id: s64 {
-    assert(buffer_id >= 0 && buffer_id < open_buffers.count, "Attempt to create editor for nonexistent buffer");
+editors_open_buffer_in_pane :: (buffer_id: Buffer_Id, target_pane: *Editor_Pane) -> editor_id: Editor_Id {
+    assert(exists(buffer_id), "Attempt to create editor for nonexistent buffer");
     assert_leaf_pane(target_pane, "Can't open an editor in a non-leaf pane. This is a bug.");
+
+    buffer := get_buffer(buffer_id);
+    if buffer.num_times_opened < 255 then buffer.num_times_opened += 1;
 
     defer activate_pane(target_pane);
 
     // Is there an editor for this buffer already in this pane?
     for target_pane.editor_ids {
-        editor := *open_editors[it];
+        editor := get_editor(it);
         if editor.buffer_id == buffer_id {
             target_pane.editor_index = it_index;  // select the editor
             return it;
@@ -863,11 +871,11 @@ editors_open_buffer_in_pane :: (buffer_id: s64, target_pane: *Editor_Pane) -> ed
     }
 
     // Build a list of editors which are already open in other panes which we don't want to touch
-    _find_existing_editors_for_buffer :: (buffer_id: s64, current_pane: *Editor_Pane, results: *[..] s64) {
+    _find_existing_editors_for_buffer :: (buffer_id: Buffer_Id, current_pane: *Editor_Pane, results: *[..] Editor_Id) {
         if current_pane == null return;
         if current_pane.layout == .single {
             for current_pane.editor_ids {
-                editor := *open_editors[it];
+                editor := get_editor(it);
                 if editor.buffer_id == buffer_id { array_add(results, it); continue; }
             }
         } else {
@@ -876,28 +884,14 @@ editors_open_buffer_in_pane :: (buffer_id: s64, target_pane: *Editor_Pane) -> ed
         }
     }
 
-    unwanted_existing_editors: [..] s64;
+    unwanted_existing_editors: [..] Editor_Id;
     unwanted_existing_editors.allocator = temp;
     _find_existing_editors_for_buffer(buffer_id, editors.root, *unwanted_existing_editors);
 
     editor_id := find_or_create_editor(buffer_id, unwanted_existing_editors);
 
-    // We always want to keep the editor if opening in a different pane
-    should_use_temporary_editor := config.settings.enable_temporary_editors && target_pane == editors.active_pane;
+    insert_editor_in_pane(editor_id, target_pane);
 
-    // Open the editor in the target pane
-    if should_use_temporary_editor && target_pane.temporary_editor_index >= 0 && target_pane.temporary_editor_index < target_pane.editor_ids.count{
-        // Remove old temporary editor
-        old_temporary_editor_id := target_pane.editor_ids[target_pane.temporary_editor_index];
-        remove_editor_from_pane(target_pane, old_temporary_editor_id);
-        editor_do_post_close_cleanup(old_temporary_editor_id);
-    }
-    new_index := target_pane.editor_index + 1;
-    array_insert_at(*target_pane.editor_ids, editor_id, new_index);
-    target_pane.editor_index = new_index;
-    if should_use_temporary_editor then target_pane.temporary_editor_index = new_index;
-
-    // In case we've just opened a previously closed editor, remove it from the closed list
     array_ordered_remove_by_value(*recently_closed_editors, editor_id);
 
     return editor_id;
@@ -952,14 +946,14 @@ editors_find_pane_by_number :: (number: s64) -> *Editor_Pane {
     return _find_by_number(editors.root, number);;
 }
 
-editors_find_pane_with_editor :: (editor_id: s64) -> *Editor_Pane, editor_index: int {
+editors_find_pane_with_editor :: (editor_id: Editor_Id) -> *Editor_Pane, editor_index: int {
     pane, editor_index := _find_pane_with_editor_id(editor_id, editors.root);
     if pane then assert_leaf_pane(pane, "Only leaf panes can have editors. This is a bug.");
     return pane, editor_index;
 }
 
 // Returns the first one it sees
-editors_find_pane_with_buffer :: (buffer_id: s64) -> *Editor_Pane, editor_index: int {
+editors_find_pane_with_buffer :: (buffer_id: Buffer_Id) -> *Editor_Pane, editor_index: int {
     pane, editor_index := _find_pane_with_buffer_id(buffer_id, editors.root);
     if pane then assert_leaf_pane(pane, "Only leaf panes can have editors. This is a bug.");
     return pane, editor_index;
@@ -967,7 +961,7 @@ editors_find_pane_with_buffer :: (buffer_id: s64) -> *Editor_Pane, editor_index:
 
 #scope_file
 
-_find_pane_with_editor_id :: (editor_id: s64, current_pane: *Editor_Pane) -> *Editor_Pane, editor_index := -1 {
+_find_pane_with_editor_id :: (editor_id: Editor_Id, current_pane: *Editor_Pane) -> *Editor_Pane, editor_index := -1 {
     if !current_pane return null;
 
     found, editor_index := array_find(current_pane.editor_ids, editor_id);
@@ -979,11 +973,11 @@ _find_pane_with_editor_id :: (editor_id: s64, current_pane: *Editor_Pane) -> *Ed
     return pane, editor_index;
 }
 
-_find_pane_with_buffer_id :: (buffer_id: s64, current_pane: *Editor_Pane) -> *Editor_Pane, editor_index := -1 {
+_find_pane_with_buffer_id :: (buffer_id: Buffer_Id, current_pane: *Editor_Pane) -> *Editor_Pane, editor_index := -1 {
     if !current_pane return null;
 
     for current_pane.editor_ids {
-        editor := *open_editors[it];
+        editor := get_editor(it);
         if buffer_id == editor.buffer_id return current_pane, it_index;
     }
 
@@ -995,20 +989,20 @@ _find_pane_with_buffer_id :: (buffer_id: s64, current_pane: *Editor_Pane) -> *Ed
 
 #scope_export
 
-editors_show_existing_buffer :: (buffer_id: s64) -> found: bool {
+editors_show_existing_buffer :: (buffer_id: Buffer_Id) -> found: bool {
     if buffer_id < 0 return false;
 
     // Prefer the active editor if it already has the buffer open
     if get_visible_buffer_id(editors.active_pane) == buffer_id return true;
 
-    _find_by_buffer_id :: (pane: *Editor_Pane, buffer_id: s64, prefer_visible := false) -> *Editor_Pane, editor_index: s64 = -1 {
+    _find_by_buffer_id :: (pane: *Editor_Pane, buffer_id: Buffer_Id, prefer_visible := false) -> *Editor_Pane, editor_index: s64 = -1 {
         if !pane return null;
 
         if prefer_visible {
             if get_visible_buffer_id(pane) == buffer_id return pane, pane.editor_index;
         } else {
             for pane.editor_ids {
-                editor := *open_editors[it];
+                editor := get_editor(it);
                 if editor.buffer_id == buffer_id return pane, it_index;
             }
         }
@@ -1040,15 +1034,15 @@ editors_show_existing_buffer :: (buffer_id: s64) -> found: bool {
     return true;
 }
 
-get_visible_editor_id :: inline (pane: *Editor_Pane) -> s64 {
+get_visible_editor_id :: inline (pane: *Editor_Pane) -> Editor_Id {
     if !pane || !pane.editor_ids return -1;
     return pane.editor_ids[pane.editor_index];
 }
 
-get_visible_buffer_id :: (pane: *Editor_Pane) -> s64 {
+get_visible_buffer_id :: (pane: *Editor_Pane) -> Buffer_Id {
     editor_id := get_visible_editor_id(pane);
     if editor_id >= 0 {
-        editor := *open_editors[editor_id];
+        editor := get_editor(editor_id);
         return editor.buffer_id;
     }
     return -1;
@@ -1063,7 +1057,7 @@ action_move_cursor_to_viewport_center :: (editor: *Editor, buffer: Buffer) {
     // We assume that editors always take up most of the screen vertically.
     // If that ever changes we'll need to change this code (and do it when we know the layout)
     cursor_px_pos := editor.viewport.top +  window_height / 2;
-    coords := Coords.{ line = xx (cursor_px_pos / line_height), col = 0 };
+    coords := Coords.{ line = xx (cursor_px_pos / get_line_height()), col = 0 };
     cursor.pos = coords_to_offset(editor, buffer, coords);
     cursor.sel = cursor.pos;
     editor.cursor_moved = true;
@@ -1138,7 +1132,7 @@ organise_cursors :: (using editor: *Editor, selection_mode: *Selection_Mode = nu
     }
 
     // Put cursors in valid spots
-    buffer := *open_buffers[buffer_id];
+    buffer := get_buffer(buffer_id);
     for * cursor : cursors { put_cursor_in_valid_spot(cursor, buffer); }
 
     if original_cursor >= cursors.count then original_cursor = main_cursor;  // we don't remember original cursor on edits (maybe we should)
@@ -1192,11 +1186,11 @@ get_max_real_line_num :: inline (buffer: Buffer) -> s32 {
 
 get_max_y_scroll :: (editor: Editor, buffer: Buffer) -> s32 {
     assert(!buffer.dirty);
-    return max(cast(s32) (get_max_line_num(editor, buffer)  * line_height), 0);
+    return max(cast(s32) (get_max_line_num(editor, buffer)  * get_line_height()), 0);
 }
 
-add_paste_animation :: (editor_id: s64, range: Offset_Range) {
-    if !config.settings.show_paste_effect return;
+add_paste_animation :: (editor_id: Editor_Id, range: Offset_Range) {
+    if !context.config.settings.show_paste_effect return;
 
     anim := array_add(*editor_paste_animations);
     anim.editor_id = editor_id;
@@ -1292,11 +1286,11 @@ action_close_editor :: (event: *Input.Event) {
     defer_action_close_editor(get_active_editor_id());
 }
 
-close_editor_by_id :: (editor_id: s64) -> *Editor_Pane {
+close_editor_by_id :: (editor_id: Editor_Id) -> *Editor_Pane {
     pane := get_pane_by_editor_id(editor_id);
     if !pane return null;
 
-    if config.settings.closing_last_editor_should_exit_program && pane.editor_ids.count == 1 && pane == editors.root {
+    if context.config.settings.closing_last_editor_should_exit_program && pane.editor_ids.count == 1 && pane == editors.root {
         // Do it before actually closing the editor to avoid flickering
         defer_action_quit();
         return null;
@@ -1308,8 +1302,7 @@ close_editor_by_id :: (editor_id: s64) -> *Editor_Pane {
 
     if editor_id == active_editor_id {
         // We just closed the active editor
-        new_editor_id := get_visible_editor_id(pane);
-        make_editor_active(new_editor_id);
+        activate_pane(pane);
     }
 
     editor_do_post_close_cleanup(editor_id);
@@ -1317,8 +1310,8 @@ close_editor_by_id :: (editor_id: s64) -> *Editor_Pane {
     return pane;
 }
 
-editor_do_post_close_cleanup :: (editor_id: s64) {
-    editor := *open_editors[editor_id];
+editor_do_post_close_cleanup :: (editor_id: Editor_Id) {
+    editor := get_editor(editor_id);
     buffer_id := editor.buffer_id;
 
     if num_editors_for_buffer_in_the_tree(buffer_id) <= 0 then close_buffer(buffer_id);
@@ -1330,11 +1323,11 @@ editor_do_post_close_cleanup :: (editor_id: s64) {
     array_ordered_remove_by_value(*recently_closed_editors, editor_id);
     array_add(*recently_closed_editors, editor_id);
 
-    open_file_dialog.should_refresh_entries = true;
+    open_file_dialog_invalidate_buffer(get_buffer(buffer_id));
 }
 
-close_buffer :: (buffer_id: s64) {
-    buffer := *open_buffers[buffer_id];
+close_buffer :: (buffer_id: Buffer_Id) {
+    buffer := get_buffer(buffer_id);
 
     if is_unsaved(buffer) {
         if buffer.has_file then reload_from_disk(buffer_id, force = true);
@@ -1348,15 +1341,15 @@ close_buffer :: (buffer_id: s64) {
     array_ordered_remove_by_value(*most_recent_buffers, buffer_id);
 }
 
-num_editors_for_buffer_in_the_tree :: (buffer_id: s64) -> int {
+num_editors_for_buffer_in_the_tree :: (buffer_id: Buffer_Id) -> int {
     // A buffer can have several editors, but not all of them might be in the editor tree
-    _num_editors_in_subtree :: (pane: *Editor_Pane, buffer_id: s64) -> int {
+    _num_editors_in_subtree :: (pane: *Editor_Pane, buffer_id: Buffer_Id) -> int {
         if !pane return 0;
 
         num_editors := 0;
         if pane.layout == .single {
             for pane.editor_ids {
-                editor := *open_editors[it];
+                editor := get_editor(it);
                 if editor.buffer_id == buffer_id then num_editors += 1;
             }
         } else {
@@ -1369,12 +1362,13 @@ num_editors_for_buffer_in_the_tree :: (buffer_id: s64) -> int {
     return _num_editors_in_subtree(editors.root, buffer_id);
 }
 
-reset_all_editors_for_buffer :: (buffer_id: s64) {
+reset_all_editors_for_buffer :: (buffer_id: Buffer_Id) {
     for * editor : open_editors {
         if editor.buffer_id != buffer_id  continue;
 
+        editor_id := editor.id;
         free_editor(editor);
-        editor.* = Editor.{ buffer_id = buffer_id };
+        editor.* = Editor.{ id = editor_id, buffer_id = buffer_id };
         add(*editor.cursors, Cursor.{});
     }
 }
@@ -1383,11 +1377,12 @@ action_close_other_editors_in_pane :: () {
     if build_panel_is_active() return;
 
     active_editor_id := get_active_editor_id();
+    editor := get_editor(active_editor_id);
 
     defer_action_close_editors_for_pane(editors.active_pane, except = active_editor_id, notify = true);
 
     unsaved_buffer_ids := get_unsaved_buffers_in_subtree(editors.active_pane);
-    array_unordered_remove_by_value(*unsaved_buffer_ids, open_editors[active_editor_id].buffer_id);  // don't ask about the active buffer, we're not closing it
+    array_unordered_remove_by_value(*unsaved_buffer_ids, editor.buffer_id);  // don't ask about the active buffer, we're not closing it
     for unsaved_buffer_ids {
         if num_editors_for_buffer_in_the_tree(it) >= 2  remove it;
     }
@@ -1407,6 +1402,7 @@ close_all_editors :: () {
 
     for open_editors  close_buffer(it.buffer_id);
 
+    editors.active_pane = null;
     _free_pane_tree(editors.root);
 
     editors.root = New(Editor_Pane);
@@ -1417,9 +1413,9 @@ close_all_editors :: () {
 action_close_other_panes :: () {
     defer_action_close_other_panes();
 
-    buffer_ids_in_active_pane: [..] s64;
+    buffer_ids_in_active_pane: [..] Buffer_Id;
     buffer_ids_in_active_pane.allocator = temp;
-    for editors.active_pane.editor_ids  array_add(*buffer_ids_in_active_pane, open_editors[it].buffer_id);
+    for editors.active_pane.editor_ids  array_add(*buffer_ids_in_active_pane, get_editor(it).buffer_id);
 
     unsaved_buffer_ids_in_other_panes := get_unsaved_buffers_in_subtree(editors.root, except = editors.active_pane);
     for unsaved_buffer_ids_in_other_panes {
@@ -1428,11 +1424,11 @@ action_close_other_panes :: () {
     defer_action_save_buffers(unsaved_buffer_ids_in_other_panes);
 }
 
-get_unsaved_buffers_in_subtree :: (pane: *Editor_Pane, except: *Editor_Pane = null) -> [] s64 /* temp */ {
-    unsaved_buffer_ids: [..] s64;
+get_unsaved_buffers_in_subtree :: (pane: *Editor_Pane, except: *Editor_Pane = null) -> [] Buffer_Id /* temp */ {
+    unsaved_buffer_ids: [..] Buffer_Id;
     unsaved_buffer_ids.allocator = temp;
 
-    _collect_unsaved_buffers :: (pane: *Editor_Pane, except: *Editor_Pane, results: *[..] s64) {
+    _collect_unsaved_buffers :: (pane: *Editor_Pane, except: *Editor_Pane, results: *[..] Buffer_Id) {
         if !pane return;
         if pane == except return;
 
@@ -1462,7 +1458,7 @@ close_other_panes :: () {
     // Close buffers in other panes
     // NOTE: must be done before everything else is destroyed!
     for open_editors {
-        if array_find(active_pane.editor_ids, it_index) continue;
+        if array_find(active_pane.editor_ids, it.id) continue;
         if num_editors_for_buffer_in_the_tree(it.buffer_id) <= 1 then close_buffer(it.buffer_id);
     }
 
@@ -1493,7 +1489,7 @@ _free_pane_tree :: (pane: *Editor_Pane) {
 
 #scope_export
 
-remove_editor_from_pane :: (pane: *Editor_Pane, editor_id: s64) {
+remove_editor_from_pane :: (pane: *Editor_Pane, editor_id: Editor_Id) {
     found, index := array_find(pane.editor_ids, editor_id);
     if !found return;
 
@@ -1559,7 +1555,7 @@ close_pane :: (pane: *Editor_Pane) {
     if sibling == editors.active_pane then editors.active_pane = parent;
 
     for pane.editor_ids {
-        buffer_id := open_editors[it].buffer_id;
+        buffer_id := get_editor(it).buffer_id;
         if num_editors_for_buffer_in_the_tree(buffer_id) <= 0 then close_buffer(buffer_id);
     }
 
@@ -1662,7 +1658,7 @@ close_search_bar :: inline (editor: *Editor, jump_to_original_cursor := false, j
         editor.scroll_to_cursor = .yes;
     }
 
-    if !keep_results && !config.settings.persist_local_search_results {
+    if !keep_results && !context.config.settings.persist_local_search_results {
         reset_search_results(*editor.search_bar);
         editor.refresh_selection = true;
     }
@@ -1805,7 +1801,7 @@ search_and_update_results :: (using editor: *Editor, buffer: Buffer, jump := fal
         return;
     }
 
-    if config.settings.search_is_case_sensitive_when_uppercase_present && !search_bar.case_sensitive_toggled_manually {
+    if context.config.settings.search_is_case_sensitive_when_uppercase_present && !search_bar.case_sensitive_toggled_manually {
         search_bar.case_sensitive = contains_uppercase_ascii(needle);
     }
 
@@ -1836,6 +1832,7 @@ free_editor :: (using editor: *Editor) {
     reset(*search_bar.vim_original_cursors);
     free(search_bar.vim_history.draft);
     reset(*wrapped_line_starts);
+    free_text_input(*search_bar.input);
 }
 
 action_move_editor :: (placement: Editor_Placement) {
@@ -1844,8 +1841,9 @@ action_move_editor :: (placement: Editor_Placement) {
 
     active_pane := editors.active_pane;
     editor_id := get_active_editor_id();
-    if editor_id < 0 return;  // nothing to move
-    buffer_id := open_editors[editor_id].buffer_id;
+    found, editor := find_editor(editor_id);
+    if !found return;
+    buffer_id := editor.buffer_id;
 
     remove_editor_from_pane(active_pane, editor_id);
 
@@ -1855,7 +1853,7 @@ action_move_editor :: (placement: Editor_Placement) {
 
     replaced_existing := false;
     for target_pane.editor_ids {
-        editor := *open_editors[it];
+        editor := get_editor(it);
         if editor.buffer_id == buffer_id {
             target_pane.editor_ids[it_index] = editor_id;
             target_pane.editor_index = it_index;
@@ -1877,10 +1875,18 @@ action_move_editor :: (placement: Editor_Placement) {
 
 activate_pane :: (pane: *Editor_Pane) {
     if !pane return;
-    assert(pane.layout == .single, "Trying to activate a non-leaf pane. This is a bug.");
-    editor_id := get_visible_editor_id(pane);
-    if editor_id >= 0 then make_editor_active(editor_id);
+    assert_leaf_pane(pane);
+
+    pane_changed := editors.active_pane != pane;
     editors.active_pane = pane;
+
+    activate_editors();
+
+    if pane_changed && editors.expand_active_pane then expand_pane(pane);
+
+    update_active_editor(get_visible_editor_id(pane));
+
+    redraw_requested = true;
 }
 
 activate_closest_single_pane :: (pane: *Editor_Pane, prefer_child1: bool) {
@@ -1913,6 +1919,18 @@ switch_to_pane_by_number :: (number: s64) {
     }
 }
 
+get_pane_by_editor_id :: (editor_id: Editor_Id) -> *Editor_Pane {
+    _find_pane :: (pane: *Editor_Pane, editor_id: Editor_Id) -> *Editor_Pane {
+        if !pane return null;
+        if pane.layout == .single && array_find(pane.editor_ids, editor_id) return pane;
+        result := _find_pane(pane.child1, editor_id);
+        if !result then result = _find_pane(pane.child2, editor_id);
+        return result;
+    }
+
+    return _find_pane(editors.root, editor_id);
+}
+
 action_keep_editor :: () {
     maybe_make_temporary_editor_permanent();
 }
@@ -1925,38 +1943,56 @@ action_reopen_closed_editor :: () {
 
     editor_id := pop(*recently_closed_editors);
 
-    reopen_editor_by_id(editor_id);
+    editor := reopen_editor_by_id(editor_id);
 
-    make_editor_active(editor_id);
+    make_editor_active(editor.id);
 }
 
-reopen_editor_by_id :: (editor_id: s64) -> *Editor, *Buffer {
+find_editor_to_reuse :: (editor: *Editor) -> *Editor {
+    pane, index := editors_find_pane_with_editor(editor.id);
+    if pane return editor;
+
+    visible_editor := get_visible_editor_and_buffer();
+    if visible_editor && visible_editor.buffer_id == editor.buffer_id return visible_editor;
+
+    pane, index = _find_pane_with_buffer_id(editor.buffer_id, editors.active_pane);
+    if !pane then pane, index = editors_find_pane_with_buffer(editor.buffer_id);
+    if pane return get_editor(pane.editor_ids[index]);
+
+    return null;
+}
+
+reopen_editor_by_id :: (editor_id: Editor_Id) -> *Editor, *Buffer {
     editor, buffer := get_editor_and_buffer(editor_id);
 
-    pane, editor_index := editors_find_pane_with_editor(editor_id);
-    if !pane {
-        // Editor is not in the tree any more, check if there's an editor for the same buffer in the current pane first
-        found_in_active_pane := false;
-        for editors.active_pane.editor_ids {
-            if open_editors[it].buffer_id == editor.buffer_id {
-                found_in_active_pane = true;
-                editor_id = it;
-                editor, buffer = get_editor_and_buffer(editor_id);
-                break;
-            }
-        }
-
-        if !found_in_active_pane {
-            // Insert next to the visible editor in the active pane
-            active_pane := editors.active_pane;
-            array_insert_at(*active_pane.editor_ids, editor_id, active_pane.editor_index + 1);
-            active_pane.editor_index += 1;
-        }
+    existing_editor := find_editor_to_reuse(editor);
+    if existing_editor {
+        editor = existing_editor;
+    } else {
+        insert_editor_in_pane(editor_id, editors.active_pane);
     }
 
-    assert(editor != null && buffer != null, "Tried to reopen an editor which doesn't exist. This is a bug.");
+    array_ordered_remove_by_value(*recently_closed_editors, editor.id);
 
     return editor, buffer;
+}
+
+insert_editor_in_pane :: (editor_id: Editor_Id, target_pane: *Editor_Pane) {
+    // We always want to keep the editor if opening in a different pane
+    should_use_temporary_editor := context.config.settings.enable_temporary_editors && target_pane == editors.active_pane;
+
+    if should_use_temporary_editor && target_pane.temporary_editor_index >= 0 && target_pane.temporary_editor_index < target_pane.editor_ids.count{
+        old_temporary_editor_id := target_pane.editor_ids[target_pane.temporary_editor_index];
+        remove_editor_from_pane(target_pane, old_temporary_editor_id);
+        editor_do_post_close_cleanup(old_temporary_editor_id);
+    } else if target_pane.temporary_editor_index > target_pane.editor_index {
+        target_pane.temporary_editor_index += 1;
+    }
+
+    new_index := target_pane.editor_index + 1;
+    array_insert_at(*target_pane.editor_ids, editor_id, new_index);
+    target_pane.editor_index = new_index;
+    if should_use_temporary_editor then target_pane.temporary_editor_index = new_index;
 }
 
 action_duplicate_editor :: (placement: Editor_Placement) {
@@ -1964,7 +2000,8 @@ action_duplicate_editor :: (placement: Editor_Placement) {
     if placement == .in_place return;
 
     active_editor_id := get_active_editor_id();
-    if active_editor_id < 0 return;  // nothing to duplicate
+    found, editor := find_editor(active_editor_id);
+    if !found return;
 
     target_pane := get_adjacent_editor_pane(editors.active_pane, placement);
     if !target_pane then target_pane = split_active_pane(placement);
@@ -1972,9 +2009,9 @@ action_duplicate_editor :: (placement: Editor_Placement) {
 
     defer activate_pane(target_pane);
 
-    duplicated_editor_id := editors_open_buffer_in_pane(open_editors[active_editor_id].buffer_id, target_pane);
-    duplicated_editor := *open_editors[duplicated_editor_id];
-    current_editor    := *open_editors[active_editor_id];  // get the pointer again because it could've become invalid
+    duplicated_editor_id := editors_open_buffer_in_pane(editor.buffer_id, target_pane);
+    duplicated_editor := get_editor(duplicated_editor_id);
+    current_editor    := get_editor(active_editor_id);  // get the pointer again because it could've become invalid
 
     // Duplicate cursors
     if !is_empty(duplicated_editor.cursors) then reset(*duplicated_editor.cursors);
@@ -2032,13 +2069,12 @@ split_active_pane :: (placement: Editor_Placement) -> *Editor_Pane, *Editor_Pane
     active_pane.number = -1;
     new_pane.number    = editors_get_next_pane_number();
 
-    empty_ids: [..] s64;
+    empty_ids: [..] Editor_Id;
     active_pane.editor_ids   = empty_ids;
     active_pane.editor_index = -1;
 
-    // We'll actually activate new_pane later. We're not activating it now because
-    // we want to detect that the active pane has changed further down
     editors.active_pane = other_pane;
+    if editors.expand_active_pane then expand_pane(other_pane);
 
     return new_pane, other_pane;
 }
@@ -2096,7 +2132,7 @@ center_pane_splitter :: () {
     start_animation(*parent.splitter_anim, parent.splitter_pos, 0.5);
     parent.saved_splitter_pos = 0.5;
 
-    editors.expanded_editor_id = -1;
+    editors.expand_active_pane = false;
 }
 
 center_all_pane_splitters :: () {
@@ -2112,7 +2148,7 @@ center_all_pane_splitters :: () {
 
     _center_splitter(editors.root);
 
-    editors.expanded_editor_id = -1;
+    editors.expand_active_pane = false;
 }
 
 assert_leaf_pane :: (pane: *Editor_Pane, msg := "Expected a leaf pane but got something else. This is a bug.") {
@@ -2216,12 +2252,13 @@ find_all :: (using search_bar: *Search_Bar, needle: string, buffer: Buffer) {
 
     offset := 0;
     skip_table := bmh_prepare_skip_table(needle, case_sensitive);
+    search_needle := ifx case_sensitive then needle else to_lower_copy(needle,, temp);
 
     while true {
         if case_sensitive {
-            offset = inline bmh_find_index_from_left(buffer_str, needle, start_index = offset, skip_table, case_sensitive = true);
+            offset = inline bmh_find_index_from_left(buffer_str, search_needle, start_index = offset, skip_table, case_sensitive = true);
         } else {
-            offset = inline bmh_find_index_from_left(buffer_str, needle, start_index = offset, skip_table, case_sensitive = false);
+            offset = inline bmh_find_index_from_left(buffer_str, search_needle, start_index = offset, skip_table, case_sensitive = false);
         }
         if offset < 0 break;
         if whole_word {
@@ -2246,18 +2283,6 @@ find_all :: (using search_bar: *Search_Bar, needle: string, buffer: Buffer) {
 
         offset += needle.count;
     }
-}
-
-get_pane_by_editor_id :: (editor_id: s64) -> *Editor_Pane {
-    _find_pane :: (pane: *Editor_Pane, editor_id: s64) -> *Editor_Pane {
-        if !pane return null;
-        if pane.layout == .single && array_find(pane.editor_ids, editor_id) return pane;
-        result := _find_pane(pane.child1, editor_id);
-        if !result then result = _find_pane(pane.child2, editor_id);
-        return result;
-    }
-
-    return _find_pane(editors.root, editor_id);
 }
 
 get_adjacent_editor_pane :: (pane: *Editor_Pane, placement: Editor_Placement) -> *Editor_Pane {
@@ -2320,13 +2345,7 @@ gather_leaf_pane_rects :: () -> [] Leaf_Pane_Rect /* temp */ {
             return;
         }
 
-        // NOTE: this logic is duplicated in draw_editor_pane, but here we're not using splitter width as a margin
-        rect1, rect2: Rect;
-        if pane.layout == .horizontal {
-            rect1, rect2 = cut_left(rect, rect.w * pane.splitter_pos + PANE_SPLITTER_WIDTH);
-        } else {
-            rect1, rect2 = cut_top(rect, rect.h * pane.splitter_pos - PANE_SPLITTER_WIDTH);
-        }
+        rect1, rect2 := get_pane_split_rects(pane, rect, for_drawing = false);
 
         _gather_rects(pane.child1, rect1, result);
         _gather_rects(pane.child2, rect2, result);
@@ -2382,148 +2401,13 @@ init_editors :: () {
     editors.active_pane = editors.root;
 }
 
-deinit_editors :: () {
-    _free_pane_tree(editors.root);
-    editors.root = null;
-    editors.active_pane = null;
-}
-
 init_buffers :: () {
     // 3000 * 70% = 2100 is a reasonable number of text files in a workspace, which
     // most codebases will hopefully not exceed (so that we don't have to grow the hash table)
     table_resize(*buffers_table, 3000);
-    init(*open_buffers_lock);
 
     global_config_buffer_id = -1;
     global_troubleshooting_buffer_id = -1;
-}
-
-deinit_buffers :: () {
-    for buffer_id, buffer_path : buffers_table {
-        free(buffer_path);
-    }
-    deinit(*buffers_table);
-    array_reset_keeping_memory(*most_recent_buffers);
-}
-
-get_lang_from_path :: (full_path: string) -> Buffer.Lang {
-    lang: Buffer.Lang = .Plain_Text;
-
-    path_, basename, extension, basename_with_extension := path_decomp(full_path);
-
-    // Try to get lang from the user-provided mapping first
-    for config.workspace.file_associations {
-        if path_wildcard_match(basename_with_extension, it.wildcard) return it.lang;
-    }
-
-    // Get lang from the builtin mapping
-    lowercase_extension := to_lower_copy(extension,, temp);
-    if lowercase_extension == {
-        case "jai";             lang = .Jai;
-        case "cs";              lang = .CSharp;
-        case "d";               lang = .D;
-        case "dart";            lang = .Dart;
-        case "focus-config";    lang = .Focus_Config;
-        case "focus-theme";     lang = .Focus_Theme;
-        case "go";              lang = .Golang;
-        case "lua";             lang = .Lua;
-        case "luau";            lang = .Luau;
-        case "java";            lang = .Java;
-        case "vala";            lang = .Vala;
-        case "vapi";            lang = .Vala;
-        case "odin";            lang = .Odin;
-        case "ps1";             lang = .Powershell;
-        case "py";              lang = .Python;
-        case "rpy";             lang = .RenPy;
-        case "rs";              lang = .Rust;
-        case "json";            lang = .Json;
-        case "toml";            lang = .Toml;
-        case "yang";            lang = .Yang;
-        case "zig";             lang = .Zig;
-        case "tal";             lang = .Uxntal;
-        case "md";              lang = .Markdown;
-        case "bat";             lang = .Batch;
-        case "cmd";             lang = .Batch;
-        case "swift";           lang = .Swift;
-
-        case "ts";              lang = .Js;
-        case "tsx";             lang = .Js;
-        case "jsx";             lang = .Js;
-        case "js";              lang = .Js;
-
-        case "vert";            lang = .Glsl;
-        case "frag";            lang = .Glsl;
-        case "geom";            lang = .Glsl;
-        case "tese";            lang = .Glsl;
-        case "tesc";            lang = .Glsl;
-        case "glsl";            lang = .Glsl;
-        case "comp";            lang = .Glsl;
-
-        case "hlsl";            lang = .Hlsl;
-        case "hlsli";           lang = .Hlsl;
-        case "fx";              lang = .Hlsl;
-        case "fxh";             lang = .Hlsl;
-
-        case "c";               lang = .C;
-        case "h";               lang = .C;
-        case "inl";             lang = .Cpp;
-        case "cpp";             lang = .Cpp;
-        case "cxx";             lang = .Cpp;
-        case "c++";             lang = .Cpp;
-        case "hpp";             lang = .Cpp;
-        case "ipp";             lang = .Cpp;
-        case "cc";              lang = .Cpp;
-        case "hh";              lang = .Cpp;
-        case "m";               lang = .Cpp;
-        case "mm";              lang = .Cpp;
-        case "tpp";             lang = .Cpp;
-
-        case "html";            lang = .Html;
-        case "htm";             lang = .Html;
-        case "xhtml";           lang = .Html;
-        case "vue";             lang = .Vue;
-        case "css";             lang = .Css;
-        case "scss";            lang = .Css;
-
-        case "xml";             lang = .Xml;
-        case "xsd";             lang = .Xml;
-        case "dtd";             lang = .Xml;
-        case "xaml";            lang = .Xml;
-        case "svg";             lang = .Xml;
-        case "vcproj";          lang = .Xml;
-        case "vcxproj";         lang = .Xml;
-        case "csproj";          lang = .Xml;
-
-        case "sh";              lang = .Shell;
-        case "shlib";           lang = .Shell;
-        case "bash";            lang = .Shell;
-        case "zsh";             lang = .Shell;
-
-        case "mk";              lang = .Makefile;
-        case "mak";             lang = .Makefile;
-        case "make";            lang = .Makefile;
-
-        case "ini";             lang = .Ini;
-
-        case "diff";            lang = .Diff;
-        case "patch";           lang = .Diff;
-
-        case;
-            // Files named `.focus_config` are assumed to have no extension
-            if equal_nocase(basename_with_extension, ".focus-config") {
-                lang = .Focus_Config;
-            } else if equal_nocase(basename_with_extension, "makefile") ||
-                      equal_nocase(basename_with_extension, "gnumakefile") ||
-                      equal_nocase(basename_with_extension, "bsdmakefile") ||
-                      (lowercase_extension != "txt" &&
-                       (equal_nocase(basename, "makefile") || equal_nocase(basename, "gnumakefile") || equal_nocase(basename, "bsdmakefile"))) {
-                lang = .Makefile;
-            }
-    }
-
-    if equal_nocase(basename_with_extension, "FOCUS-CHANGELOG.txt") then lang = .Todo;
-
-    return lang;
 }
 
 select_lines :: (editor: *Editor, buffer: Buffer) {
@@ -2551,7 +2435,7 @@ scan_through_similar_chars_on_the_right :: inline (buffer: Buffer, offset: s32, 
 }
 
 cursors_start_blinking :: inline () {
-    if config.settings.cursor_blink_time_in_seconds <= 0 return;
+    if context.config.settings.cursor_blink_time_in_seconds <= 0 return;
 
     cursor_blink_start = frame_time;
     platform_set_cursor_timer(window);
@@ -2564,10 +2448,10 @@ cursors_stop_blinking :: inline () {
 }
 
 should_draw_cursors :: inline () -> bool {
-    if !cursors_blinking || config.settings.cursor_blink_time_in_seconds <= 0 return true;
+    if !cursors_blinking || context.config.settings.cursor_blink_time_in_seconds <= 0 return true;
 
     ms_since_start := cast(s64) (to_float64_seconds(frame_time - cursor_blink_start) * 1000);
-    if ms_since_start > config.settings.cursor_blink_time_in_seconds * 1000 {
+    if ms_since_start > context.config.settings.cursor_blink_time_in_seconds * 1000 {
         cursors_stop_blinking();
         return true;
     }
@@ -2575,8 +2459,8 @@ should_draw_cursors :: inline () -> bool {
 }
 
 viewport_remember_glue_point :: (using editor: *Editor, buffer: Buffer) {
-    viewport.glue_point.buffer_pos = get_line_start_offset(editor, buffer, viewport.top / cast(s32) line_height);
-    viewport.glue_point.offset_within_line = viewport.top % cast(s32) line_height;
+    viewport.glue_point.buffer_pos = get_line_start_offset(editor, buffer, viewport.top / cast(s32) get_line_height());
+    viewport.glue_point.offset_within_line = viewport.top % cast(s32) get_line_height();
     redraw_requested = true;
 }
 
@@ -2599,73 +2483,84 @@ viewport_glue_to_point :: (editor: *Editor, buffer: Buffer) -> changed: bool {
     glue_point.buffer_pos = clamp(glue_point.buffer_pos, 0, cast(s32)max(0, buffer.bytes.count-1));
     if top >= 0 {
         line := offset_to_line(editor, buffer, glue_point.buffer_pos);
-        top = line * cast(s32) line_height + glue_point.offset_within_line;
+        top = line * cast(s32) get_line_height() + glue_point.offset_within_line;
         scroll_y.target = top;
     }
     return top != old_top;
 }
 
-make_editor_active :: (editor_id: s64) {
+update_active_editor :: (editor_id: Editor_Id) {
+    prev_editor_id := editors.last_active_editor_id;
+    switched := prev_editor_id != editor_id;
+    if switched && context.config.settings.vim_mode && prev_editor_id >= 0 {
+        found_prev_editor, prev_editor := find_editor(prev_editor_id);
+        if found_prev_editor {
+            found_prev_buffer, prev_buffer := find_buffer(prev_editor.buffer_id);
+            if found_prev_buffer then vim_reset_to_normal(prev_editor, prev_buffer);
+        }
+    }
+
+    if editor_id < 0 {
+        editors.last_active_editor_id = -1;
+        update_window_title(-1);
+        return;
+    }
+
+    if switched then cursors_start_blinking();
+    editors.last_active_editor_id = editor_id;
+
+    editor, buffer := get_editor_and_buffer(editor_id);
+    if switched && context.config.settings.vim_mode {
+        vim_reset_to_normal(editor, buffer);
+    }
+    remember_last_file_backed_buffer(buffer);
+    update_window_title(buffer.id);
+    update_most_recent_buffers(buffer.id);
+    maybe_detect_and_set_indentation(buffer);
+    maybe_mark_buffer_as_deleted(buffer.id);
+}
+
+make_editor_active :: (editor_id: Editor_Id) {
     if editor_id < 0 {
         update_window_title(-1);
         return;
     }
 
-    assert(editor_id < open_editors.count, "Trying to activate editor using an invalid editor id: % (max is %)", editor_id, open_editors.count - 1);
-    prev_editor_id := editors.last_active_editor_id;
-    switched := prev_editor_id != editor_id;
-    if switched {
-        if config.settings.vim_mode && prev_editor_id >= 0 && prev_editor_id < open_editors.count {
-            prev_editor, prev_buffer := get_editor_and_buffer(prev_editor_id);
-            vim_reset_to_normal(prev_editor, prev_buffer);
-        }
-        cursors_start_blinking();
-    }
-    editors.last_active_editor_id = editor_id;
-
     if is_build_panel(editor_id) {
         build_panel_grab_focus();
+        update_active_editor(editor_id);
     } else if is_color_preview_panel(editor_id) {
         // TODO:
         // color_preview_grab_focus();
+        update_active_editor(editor_id);
     } else {
-        activate_editors();
         pane, editor_index := editors_find_pane_with_editor(editor_id);
-        if pane {
-            // Make the pane active
-            pane.editor_index = editor_index;
-            editors.active_pane = pane;
-        } else {
+        if !pane {
             log_error("Attempting to make an editor active, but it's missing in the pane tree. This is probably a bug.");
             return;
         }
-        // Maybe expand the newly activated editor
-        if editors.expanded_editor_id >= 0 && editors.expanded_editor_id != editor_id {
-            expand_active_editor();
-        }
+        pane.editor_index = editor_index;
+        activate_pane(pane);
     }
-
-    editor, buffer := get_editor_and_buffer(editor_id);
-    if switched && config.settings.vim_mode {
-        vim_reset_to_normal(editor, buffer);
-    }
-    update_window_title(editor.buffer_id);
-    update_most_recent_buffers(editor.buffer_id);
-    maybe_detect_and_set_indentation(buffer);
-    maybe_mark_buffer_as_deleted(editor.buffer_id);  // check in case we missed that it's deleted
 }
 
-update_most_recent_buffers :: (buffer_id: s64) {
+update_most_recent_buffers :: (buffer_id: Buffer_Id) {
     array_ordered_remove_by_value(*most_recent_buffers, buffer_id);
     array_insert_at(*most_recent_buffers, buffer_id, 0);
 }
 
-update_window_title :: (buffer_id: s64 = -1) {
+remember_last_file_backed_buffer :: inline (buffer: *Buffer) {
+    if buffer && buffer.has_file && buffer.file.full_path && !buffer.internal then editors.last_file_backed_buffer_id = buffer.id;
+}
+
+update_window_title :: (buffer_id: Buffer_Id = -1) {
+    if !window return;  // configs and command-line files are loaded before the window is created.
+
     title := window_generic_title;
     current_project_name := get_current_project_name();
     if project_config.loaded && current_project_name then title = tprint("% - %", current_project_name, title);
-    if buffer_id >= 0 {
-        buffer := open_buffers[buffer_id];
+    found, buffer := find_buffer(buffer_id);
+    if found {
         if buffer.has_file {
             title = tprint("% • % • %", buffer.file.name, buffer.file.path, title);
         } else {
@@ -2681,20 +2576,19 @@ line_wrap_is_active :: inline (editor: Editor) -> bool {
     return editor.line_wrap == .on || editor.line_wrap == .to_disable;
 }
 
-find_or_create_editor :: (buffer_id: s64, unwanted_existing_editors: [] s64 = .[]) -> editor_id: s64, created: bool {
-    assert(buffer_id >= 0 && buffer_id < open_buffers.count, "Attempt to create editor for nonexistent buffer");
+find_or_create_editor :: (buffer_id: Buffer_Id, unwanted_existing_editors: [] Editor_Id = .[]) -> editor_id: Editor_Id, created: bool {
+    assert(exists(buffer_id), "Attempt to create editor for nonexistent buffer");
     for open_editors {
-        if it.buffer_id == buffer_id && !array_find(unwanted_existing_editors, it_index) {
-            return it_index, false;
+        if it.buffer_id == buffer_id && !array_find(unwanted_existing_editors, it.id) {
+            return it.id, false;
         }
     }
 
-    editor_id := open_editors.count;
-    editor := array_add(*open_editors);
+    editor_id, editor := register_new_editor();
     editor.buffer_id = buffer_id;
     add(*editor.cursors, Cursor.{});
 
-    buffer := *open_buffers[buffer_id];
+    buffer := get_buffer(buffer_id);
 
     buffer.num_editors_open += 1;
 
@@ -2806,7 +2700,7 @@ create_cursors_around :: (using editor: *Editor, buffer: Buffer) {
 
     organise_cursors(editor);
 
-    from_cursors := NewArray(cursors.count, Cursor, false,, temp);
+    from_cursors := NewArray(cursors.count, Cursor, initialize = false,, temp);
     memcpy(from_cursors.data, cursors.data, cursors.count * size_of(Cursor));
 
     for from_cursor : from_cursors {
@@ -3136,11 +3030,11 @@ action_save :: () {
 
     maybe_make_temporary_editor_permanent();
 
-    save(open_editors[editor_id].buffer_id);
+    save(get_editor(editor_id).buffer_id);
 }
 
-action_open_file_directory :: (buffer_id: s64) {
-    buffer := *open_buffers[buffer_id];
+action_open_file_directory :: (buffer_id: Buffer_Id) {
+    buffer := get_buffer(buffer_id);
 
     if !buffer.has_file || !buffer.file.full_path {
         add_user_warning("Buffer has no associated file", dismiss_in_seconds = 5);
@@ -3156,8 +3050,8 @@ action_open_file_directory :: (buffer_id: s64) {
     platform_open_in_explorer(path);
 }
 
-action_open_file_directory_in_terminal :: (buffer_id: s64) {
-    buffer := *open_buffers[buffer_id];
+action_open_file_directory_in_terminal :: (buffer_id: Buffer_Id) {
+    buffer := get_buffer(buffer_id);
 
     if !buffer.has_file || !buffer.file.full_path {
         add_user_warning("Buffer has no associated file", dismiss_in_seconds = 5);
@@ -3173,8 +3067,8 @@ action_open_file_directory_in_terminal :: (buffer_id: s64) {
     platform_open_in_terminal(path);
 }
 
-action_reload_from_disk :: (buffer_id: s64) {
-    buffer := *open_buffers[buffer_id];
+action_reload_from_disk :: (buffer_id: Buffer_Id) {
+    buffer := get_buffer(buffer_id);
     if !buffer.has_file || !buffer.file.full_path {
         add_user_warning("Buffer has no associated file", dismiss_in_seconds = 5);
         return;
@@ -3191,23 +3085,31 @@ toggle_expand :: () {
     if build_panel_is_active() {
         build_panel_toggle_height();
     } else {
-        toggle_editor_expand();
+        toggle_pane_expand();
     }
 }
 
-toggle_editor_expand :: () {
+toggle_pane_expand :: () {
     if editors_get_layout() != .Multi return;
 
-    active_editor_id := get_active_editor_id();
-    if active_editor_id < 0 return;  // no active editor
+    editors.expand_active_pane = !editors.expand_active_pane;
 
-    if editors.expanded_editor_id == -1 {
-        // Expand
+    if editors.expand_active_pane {
         remember_all_splitter_positions();
-        expand_active_editor();
-    } else if editors.expanded_editor_id == active_editor_id {
-        editors.expanded_editor_id = -1;
+        expand_pane(editors.active_pane);
+    } else {
         restore_saved_splitter_positions();
+    }
+}
+
+expand_pane :: (pane: *Editor_Pane) {
+    parent := pane.parent;
+    while parent != null {
+        assert(parent.layout != .single);
+        splitter_target := ifx parent.child1 == pane then 0.9 else 0.1;
+        start_animation(*parent.splitter_anim, parent.splitter_pos, splitter_target);
+        pane = parent;
+        parent = pane.parent;
     }
 }
 
@@ -3235,20 +3137,6 @@ restore_saved_splitter_positions :: () {
         _restore_pos(child2);
     }
     _restore_pos(editors.root);
-}
-
-expand_active_editor :: () {
-    editors.expanded_editor_id = get_active_editor_id();
-
-    pane   := editors.active_pane;
-    parent := pane.parent;
-    while parent != null {
-        assert(parent.layout != .single);
-        splitter_target := ifx parent.child1 == pane then 0.9 else 0.1;
-        start_animation(*parent.splitter_anim, parent.splitter_pos, splitter_target);
-        pane = parent;
-        parent = pane.parent;
-    }
 }
 
 action_scroll_viewport :: (action: Action_Editors, event: Input.Event, editor: Editor, direction: Smooth_Scroll_Direction, fast := false) {
@@ -3531,7 +3419,7 @@ move_cursors_to_empty_line :: (editor: *Editor, buffer: Buffer, dir: enum { up; 
 }
 
 move_cursors_by_page :: (editor: *Editor, buffer: Buffer, dir: enum { up; down; }) {
-    page_size := cast(s32) (window_height / line_height);
+    page_size := cast(s32) (window_height / get_line_height());
 
     for * cursor : editor.cursors {
         coords := offset_to_coords(editor, buffer, cursor.pos);
@@ -3609,7 +3497,7 @@ break_line :: (editor: *Editor, buffer: *Buffer) {
 
     // Remember by how much we need to indent the new lines upfront to avoid any scanning of the dirty buffer later
     Space :: struct { start: s32; count: s32; original_start: s32; }  // not a string to avoid invalid pointers
-    space_per_cursor := NewArray(editor.cursors.count, Space, false,, allocator = temp);
+    space_per_cursor := NewArray(editor.cursors.count, Space, initialize = false,, allocator = temp);
     for cursor : editor.cursors {
         selection := get_selection(cursor);
         indent := get_real_line_indentation(buffer, offset_to_real_line(buffer, selection.start));
@@ -3649,7 +3537,7 @@ insert_indented_line :: (editor: *Editor, buffer: *Buffer, below: bool) {
     new_edit_group(buffer, editor);
 
     Line_Info :: struct { offset: s32; space: struct { start, count, original_start: s32; }; last_line: bool; }
-    line_info_per_cursor := NewArray(editor.cursors.count, Line_Info, false,, allocator = temp);
+    line_info_per_cursor := NewArray(editor.cursors.count, Line_Info, initialize = false,, allocator = temp);
     for cursor : editor.cursors {
         selection := get_selection(cursor);
         line := offset_to_real_line(buffer, ifx below then selection.end else selection.start);
@@ -3675,6 +3563,7 @@ insert_indented_line :: (editor: *Editor, buffer: *Buffer, below: bool) {
         cursor.pos = line_info.offset + xx insert_str.count - 1;
         cursor.col_wanted = -1;
     }
+
     editor.cursor_moved = true;
 }
 
@@ -3709,7 +3598,7 @@ delete_right :: (editor: *Editor, buffer: *Buffer, by: Movement_Type) {
 delete_left_char :: (editor: *Editor, buffer: *Buffer) {
     tab_size := get_buffer_tab_size(buffer);
 
-    should_delete_closing_bracket := config.settings.auto_close_brackets && all_cursors_can_auto_delete_closing_bracket(editor, buffer);
+    should_delete_closing_bracket := context.config.settings.auto_close_brackets && all_cursors_can_auto_delete_closing_bracket(editor, buffer);
 
     any_cursor_has_selection := false;
     for editor.cursors { if has_selection(it) { any_cursor_has_selection = true; break; } }
@@ -3717,7 +3606,7 @@ delete_left_char :: (editor: *Editor, buffer: *Buffer) {
     // NOTE: we don't have to worry about a cursor with no selection being immediately next
     //       to the non-cursor end of another cursor's selection (thanks to organise_cursors),
     //       so it should be safe to delete at least one character to the left of every cursor if there is one
-    range_per_cursor := NewArray(editor.cursors.count, Offset_Range, false,, allocator = temp);
+    range_per_cursor := NewArray(editor.cursors.count, Offset_Range, initialize = false,, allocator = temp);
     for cursor : editor.cursors {
         if should_delete_closing_bracket {
             range_per_cursor[it_index] = .{ start = cursor.pos - 1, end = cursor.pos + 1 };
@@ -4338,7 +4227,7 @@ join_lines :: (editor: *Editor, buffer: *Buffer, in_between := " ") {
 sort_lines :: (editor: *Editor, buffer: *Buffer) {
     line_ranges := get_whole_line_ranges_for_cursors(editor, buffer, merge_adjacent = false);
 
-    cursor_positions := remember_cursor_positions(editor.buffer_id, .active_editor);
+    cursor_positions := remember_cursor_positions(editor.buffer_id);
 
     for * line_range : line_ranges {
         range_str := get_range_as_string(buffer, line_range.range);
@@ -4492,7 +4381,7 @@ copy_selection_to_clipboard :: (editor: *Editor, buffer: *Buffer, cut := false, 
     // Check if there's anything to copy else we exit early so we don't trash the clipboard
     any_selection := false;
     for editor.cursors { if has_selection(it) { any_selection = true; break; } }
-    if !any_selection && !cut && !config.settings.copy_whole_line_without_selection return;
+    if !any_selection && !cut && !context.config.settings.copy_whole_line_without_selection return;
 
     if cut && cut_lines_without_selection {
         // When cutting, cut whole lines for cursors which don't have selection.
@@ -4514,7 +4403,7 @@ copy_selection_to_clipboard :: (editor: *Editor, buffer: *Buffer, cut := false, 
         if has_selection(cursor) {
             selected_str := get_selected_string(cursor, buffer);
             str = ifx !is_last_cursor then join(selected_str, "\n") else selected_str;
-        } else if cut || config.settings.copy_whole_line_without_selection {
+        } else if cut || context.config.settings.copy_whole_line_without_selection {
             line_num := offset_to_real_line(buffer, cursor.pos);
             str = get_real_line_as_string(buffer, line_num);
         } else {
@@ -5049,38 +4938,20 @@ action_toggle_line_wrap :: (editor: *Editor) {
     redraw_requested = true;
 }
 
-action_toggle_line_numbers :: () {
+action_toggle_line_numbers :: (buffer: *Buffer) {
+    current := ifx force_show_line_numbers.is_set then force_show_line_numbers.value else get_settings(buffer).show_line_numbers;
+    force_show_line_numbers = some(!current);
     redraw_requested = true;
-
-    _, buffer := get_active_editor_and_buffer();
-    if buffer {
-        buffer_settings := get_settings(buffer);
-        if buffer_settings != *config.settings {
-            buffer_settings.show_line_numbers = !buffer_settings.show_line_numbers;
-            return;
-        }
-    }
-
-    config.settings.show_line_numbers = !config.settings.show_line_numbers;
 }
 
 action_toggle_pane_numbers :: () {
-    config.settings.show_pane_numbers = !config.settings.show_pane_numbers;
+    context.config.settings.show_pane_numbers = !context.config.settings.show_pane_numbers;
 }
 
-action_toggle_indent_guides :: () {
+action_toggle_indent_guides :: (buffer: *Buffer) {
+    current := ifx force_draw_indent_guides.is_set then force_draw_indent_guides.value else get_settings(buffer).draw_indent_guides;
+    force_draw_indent_guides = some(!current);
     redraw_requested = true;
-
-    _, buffer := get_active_editor_and_buffer();
-    if buffer {
-        buffer_settings := get_settings(buffer);
-        if buffer_settings != *config.settings {
-            buffer_settings.draw_indent_guides = !buffer_settings.draw_indent_guides;
-            return;
-        }
-    }
-
-    config.settings.draw_indent_guides = !config.settings.draw_indent_guides;
 }
 
 action_copy_current_line_info :: (using editor: *Editor, buffer: Buffer) {
@@ -5092,8 +4963,8 @@ action_copy_current_line_info :: (using editor: *Editor, buffer: Buffer) {
     add_success_message("String '%' copied to clipboard", line_info, dismiss_in_seconds = 5);
 }
 
-action_copy_current_file_path :: (buffer_id: s64) {
-    buffer := *open_buffers[buffer_id];
+action_copy_current_file_path :: (buffer_id: Buffer_Id) {
+    buffer := get_buffer(buffer_id);
 
     if !buffer.has_file || !buffer.file.full_path {
         add_user_warning("Buffer has no associated file", dismiss_in_seconds = 5);
@@ -5248,8 +5119,8 @@ word_complete_search :: () {
     for buffer_id : most_recent_buffers {
         if buffer_id == editor.buffer_id continue;
 
-        other := *open_buffers[buffer_id];
-        if other.internal || other.binary continue;
+        found_other, other := find_buffer(buffer_id);
+        if !found_other || other.internal || other.binary continue;
         if other.deleted && !other.modified continue;
 
         search_in_buffer(to_string(other.bytes), skip_left = -1, skip_right = -1, extra_delta = OTHER_BUFFER_PENALTY);
@@ -5268,9 +5139,10 @@ word_complete_search :: () {
 word_complete_apply :: () {
     using word_complete;
     editor_id := get_visible_editor_id(editors.active_pane);
-    if !results || !open_editors[editor_id].cursors return;
+    if !results || editor_id < 0 return;
 
     editor, buffer := get_active_editor_and_buffer();
+    if !editor || !editor.cursors return;
 
     result := results[selected_result_index];
     word   := result.word;
@@ -5326,9 +5198,11 @@ Word_Result :: struct {
 word_complete: Word_Completion;
 
 Editor :: struct {
+    id: Editor_Id = -1;
+    buffer_id: Buffer_Id = -1;
+
     vim: Vim_State;
     text_height: s32; // Last rendered text area, excluding status/search bars.
-    buffer_id: s64;
 
     viewport:   Viewport;
     search_bar: Search_Bar;
@@ -5429,7 +5303,7 @@ Text_Highlight :: struct {
 }
 
 Paste_Animation :: struct {
-    editor_id: s64;
+    editor_id: Editor_Id;
     range: Offset_Range;
     coords_range: Coords_Range;
     initted := false;
@@ -5440,9 +5314,11 @@ Paste_Animation :: struct {
 Editor_State :: struct {
     root: *Editor_Pane;
     active_pane: *Editor_Pane;
+    expand_active_pane := false;
 
-    last_active_editor_id: s64 = -1;
-    expanded_editor_id: s64 = -1;
+    last_active_editor_id: Editor_Id = -1;
+
+    last_file_backed_buffer_id: Buffer_Id = -1;
 
     Layout :: enum u8 {
         None    :: 0;
@@ -5456,7 +5332,7 @@ Editor_Pane :: struct {
 
     editor_index: s64 = -1;
     temporary_editor_index: s64 = -1;
-    editor_ids: [..] s64;
+    editor_ids: [..] Editor_Id;
 
     editor_draw_info: struct {
         max_file_name_width:   float;
@@ -5495,19 +5371,12 @@ Editor_Placement :: enum {
     bottom;
 }
 
-open_buffers_lock: Mutex;  // must hold while adding a new buffer
-
-open_buffers: Simple_Bucket_Array(Buffer, items_per_bucket = 1024, max_buckets = 1024);  // 8 Kb for pointer array, ~1 million buffers is the maximum
-open_editors: [..] Editor;
-
-// A map from full buffer path to buffer id (only for the open buffers, obviously)
-buffers_table: Table(string, s64,
-                     given_hash_function = x => Hash.get_hash(to_lower_copy(x,, temp)),
-                     given_compare_function = platform_path_equals);
-
-most_recent_buffers: [..] s64;  // updated when an editor is activated, used to switch between open files
+most_recent_buffers: [..] Buffer_Id;  // updated when an editor is activated, used to switch between open files
 
 editors: Editor_State;
+
+force_show_line_numbers:  Option(bool);
+force_draw_indent_guides: Option(bool);
 
 editor_paste_animations: [..] Paste_Animation;
 
@@ -5539,15 +5408,14 @@ editor_smooth_scroll: struct {
 };
 
 
-#scope_file
+recently_closed_editors: [..] Editor_Id;
+global_config_buffer_id: Buffer_Id = -1;
+global_troubleshooting_buffer_id: Buffer_Id = -1;
 
-recently_closed_editors: [..] s64;
+#scope_file
 
 cursor_blink_start: Apollo_Time;
 cursors_blinking := false;
-
-global_config_buffer_id := -1;
-global_troubleshooting_buffer_id := -1;
 
 CURSOR_BLINK_SPEED_MS   :: 500;
 

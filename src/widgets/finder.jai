@@ -3,18 +3,27 @@ init_finder :: () {
     num_threads := max(num_cpus - 1, 1);
 
     thread_group = Thread_Group.{};
-    init(*thread_group, num_threads, group_proc = search_threadproc);
-    thread_group.name = "Finder";
+    init(*thread_group, num_threads, group_proc = search_threadproc, temporary_storage_size = 1024 * 1024, group_name = "Finder");
     thread_group.logging = false;
     for * thread_group.worker_info { it.thread.starting_context.logger_data = context.logger_data; }
 
     start(*thread_group);
 
     finder.initted = true;
+    if !is_empty(finder.input.text) then finder.need_to_refresh_results = true;
 }
 
 deinit_finder :: () {
     if finder.initted shutdown(*thread_group);
+
+    // These tasks are also tracked in outstanding_tasks.
+    array_reset_keeping_memory(*finder.request.completed_tasks);
+
+    while outstanding_tasks.count {
+        free_task(outstanding_tasks[outstanding_tasks.count - 1]);
+    }
+
+    reset_search_request(*finder.request, "", "", "");
     reset_results();
     text_input_fully_clear(*finder.input);
     finder.initted = false;
@@ -88,11 +97,7 @@ finder_open :: () {
     active_input = .input;
     case_sensitive_toggled_manually = false;
 
-    if need_to_refresh_results {
-        need_to_refresh_results = false;
-        reset_results();
-        start_new_search(force = true);
-    }
+    maybe_refresh_results();
 }
 
 finder_close :: () {
@@ -137,12 +142,9 @@ finder_update :: () {
     using finder;
     if !initted return;
 
-    // If a buffer has changed while we have the finder window open, we have to refresh
-    if finder_is_open() && need_to_refresh_results {
-        need_to_refresh_results = false;
-        reset_results();
-        start_new_search(force = true);
-    }
+    maybe_refresh_results();
+
+    if !outstanding_tasks return;
 
     tasks := get_completed_work(*thread_group);
     for tasks {
@@ -154,19 +156,30 @@ finder_update :: () {
             continue;
         }
 
-        if task.worker_limit_reached then finder.result_limit_reached = true;
-
         array_add(*request.completed_tasks, task);
         request.num_tasks_left -= 1;
         if request.num_tasks_left == 0 {
+            old_selected := -1;
+            old_match: Search_Result;
+            if request.preserve_result_position && selected >= 0 && selected < results.count {
+                old_selected = selected;
+                old_match = results[selected];
+            }
+
             // Received all data, collect all results for displaying
             total_results := 0;
-            for request.completed_tasks total_results += it.num_results;
+            result_limit_reached = false;
+            for request.completed_tasks {
+                total_results += it.results.count;
+                if it.results.count == it.max_results then result_limit_reached = true;
+            }
+
             array_resize(*results, total_results, initialize = false);
             i := 0;
             for request.completed_tasks {
-                focus_memcpy(results.data + i, it.results.data, it.num_results * size_of(Search_Result));
-                i += it.num_results;
+                if !it.results continue;
+                focus_memcpy(results.data + i, it.results.data, it.results.count * size_of(Search_Result));
+                i += it.results.count;
             }
 
             compare_search_results :: (r1: Search_Result, r2: Search_Result) -> s64 {
@@ -182,19 +195,17 @@ finder_update :: () {
             for request.completed_tasks free_task(it);
             array_reset_keeping_memory(*request.completed_tasks);
 
-            scroll_y = 0;
-            scroll_anim.target = 0;
-            selected = 0;
+            restore_result_position(old_selected, old_match);
             request.in_progress = false;
         }
     }
 
-    if request.in_progress then redraw_requested = true;
+    if request.in_progress || (finder_is_open() && need_to_refresh_results) then redraw_requested = true;
 }
 
 finder_open_selected_result :: (placement: Editor_Placement, selected_num := -1) {
     using finder;
-    if request.in_progress return;
+    if request.in_progress || need_to_refresh_results return;
     if selected_num >= 0 then selected = selected_num;
     if selected >= results.count return;
 
@@ -204,8 +215,9 @@ finder_open_selected_result :: (placement: Editor_Placement, selected_num := -1)
 }
 
 finder_open_selected_result_in_pane :: (number: s64) {
-    if finder.request.in_progress return;
-    if finder.selected >= finder.results.count return;
+    using finder;
+    if request.in_progress || need_to_refresh_results return;
+    if selected >= results.count return;
 
     target_pane := editors_find_pane_by_number(number);
     if !target_pane {
@@ -267,6 +279,7 @@ get_active_input :: () -> *Text_Input {
 
 move_cursor :: (delta: s64, wrap := false, snap := true) {
     using finder;
+    if !results return;
 
     selected += delta;
 
@@ -278,6 +291,51 @@ move_cursor :: (delta: s64, wrap := false, snap := true) {
         if selected >= results.count then selected = results.count - 1;
     }
     scroll_to_cursor = ifx snap then Scroll_Mode.snap else .yes;
+}
+
+maybe_refresh_results :: () {
+    using finder;
+    if !initted || !finder_is_open() || !need_to_refresh_results || request.in_progress return;
+    need_to_refresh_results = false;
+
+    start_new_search(force = true);
+    if !request.in_progress && results then reset_results();
+}
+
+restore_result_position :: (old_selected: int, old_match: Search_Result) {
+    using finder;
+
+    selected_by_mouse = -1;
+    if old_selected < 0 || !results {
+        selected = 0;
+        scroll_to_cursor = .no;
+        scroll_y = 0;
+        scroll_anim.target = 0;
+        return;
+    }
+
+    selected = clamp(old_selected, 0, results.count - 1);
+    best_distance := S64_MAX;
+    for result : results {
+        if result.buffer_id != old_match.buffer_id continue;
+        distance := abs(cast(s64) result.match_offset - old_match.match_offset);
+        if distance == 0 && result.match_count == old_match.match_count {
+            selected = it_index;
+            break;
+        }
+        if distance < best_distance {
+            best_distance = distance;
+            selected = it_index;
+        }
+    }
+
+    old_y := old_selected * row_height - scroll_y;
+    if selected != old_selected && old_y < viewport_height && old_y + row_height > 0 {
+        delta := cast(s32) ((selected - old_selected) * row_height);
+        scroll_y += delta;
+        scroll_anim.start  += delta;
+        scroll_anim.target += delta;
+    }
 }
 
 start_new_search :: (force := false) {
@@ -293,15 +351,18 @@ start_new_search :: (force := false) {
         return;
     }
 
-    if !force && request.needle == new_needle && request.include == new_include && request.exclude == new_exclude return;  // nothing has changed, no need to repeat
-
-    if config.settings.search_is_case_sensitive_when_uppercase_present && !case_sensitive_toggled_manually {
+    if context.config.settings.search_is_case_sensitive_when_uppercase_present && !case_sensitive_toggled_manually {
         case_sensitive = contains_uppercase_ascii(new_needle);
     }
 
-    request.case_sensitive = case_sensitive;
-    request.whole_word     = whole_word;
-    request.regex_search   = regex_search;
+    same_query := request.needle         == new_needle     &&
+                  request.include        == new_include    &&
+                  request.exclude        == new_exclude    &&
+                  request.case_sensitive == case_sensitive &&
+                  request.whole_word     == whole_word     &&
+                  request.regex_search   == regex_search;
+    if !force && same_query return;
+
     if regex_search {
         regex: re.Regexp;
 
@@ -309,44 +370,81 @@ start_new_search :: (force := false) {
         if !case_sensitive flags |= .FoldCase;
 
         regex, regex_is_valid = re.compile(new_needle, flags);
-        if !regex_is_valid return;  // only search if the regex is valid
+        if !regex_is_valid {
+            reset_search_request(*request, "", "", "");
+            reset_results();
+            return;
+        }
 
         re.uninit(*regex);
     }
 
+    request.case_sensitive = case_sensitive;
+    request.whole_word     = whole_word;
+    request.regex_search   = regex_search;
     reset_search_request(*request, new_needle, new_include, new_exclude);
-    request.in_progress = true;
+    request.preserve_result_position = same_query;
+    need_to_refresh_results = false;
 
     num_threads := thread_group.worker_info.count;
     assert(num_threads > 0);
 
-    buffers_per_task := open_buffers.count / num_threads + 1;
+    buffer_ptrs_snapshot := get_immutable_buffer_ptrs_snapshot();
+    if !buffer_ptrs_snapshot {
+        reset_results();
+        return;
+    }
+
+    max_results := context.config.settings.search_max_results;
+    num_tasks := min(num_threads, buffer_ptrs_snapshot.count, max_results);
+    buffers_per_task := buffer_ptrs_snapshot.count / num_tasks;
+    extra_buffers := buffer_ptrs_snapshot.count % num_tasks;
+    results_per_task := max_results / num_tasks;
+    extra_results := max_results % num_tasks;
     buffer_start_index := 0;
 
-    while buffer_start_index < open_buffers.count {
+    task_needle := request.needle;
+    if !request.case_sensitive && !request.regex_search {
+        task_needle = to_lower_copy(task_needle,, temp);
+    }
+
+    for 0..num_tasks-1 {
         task := New(Search_Task);
         task.request_id = request.id;
-        task.needle  = copy_string(request.needle);  // we have to copy because otherwise we'd have to sync with other threads
+        task.needle  = copy_string(task_needle);
         task.include = copy_string(request.include);
         task.exclude = copy_string(request.exclude);
         task.skip_table = array_copy(request.skip_table);
-        task.buffer_start_index = cast(s32) buffer_start_index;
-        task.buffer_end_index   = cast(s32) min(buffer_start_index + buffers_per_task - 1, open_buffers.count - 1);
+        task.buffer_ptrs_snapshot = buffer_ptrs_snapshot;
+        task.buffer_start_index = buffer_start_index;
+        task.buffer_end_index   = buffer_start_index + buffers_per_task - 1;
+        if it < extra_buffers then task.buffer_end_index += 1;
         task.case_sensitive = request.case_sensitive;
         task.whole_word = request.whole_word;
         task.regex_search = request.regex_search;
+        task.max_results = results_per_task + (ifx it < extra_results then 1 else 0);
+        task.results.allocator = focus_allocator;
+        array_reserve(*task.results, task.max_results);
+        task.config_snapshot = acquire_current_config_snapshot();
 
+        begin_buffer_snapshot_use();
+        array_add(*outstanding_tasks, task);
         add_work(*thread_group, task, needle);
         request.num_tasks_left += 1;  // only modified in the main thread so no atomics needed
 
-        buffer_start_index += buffers_per_task;
+        buffer_start_index = task.buffer_end_index + 1;
     }
 
-    if regex_search && regex_is_valid  reset_results();
+    request.in_progress = request.num_tasks_left > 0;
+    if !request.in_progress || (regex_search && !same_query) then reset_results();
 }
 
 search_threadproc :: (group: *Thread_Group, thread: *Thread, work: *void) -> Thread_Continue_Status {
     using task := cast(*Search_Task) work;
+    if search_task_is_stale(task) return .CONTINUE;
+
+    context_set_config_snapshot(task.config_snapshot);
+    defer buffer_settings_cache_destroy();
 
     regex: re.Regexp;
     if regex_search {
@@ -358,80 +456,94 @@ search_threadproc :: (group: *Thread_Group, thread: *Thread, work: *void) -> Thr
     }
     defer if regex_search then re.uninit(*regex);
 
-    // Split wildcards into arrays
-    includes: [..] string;
-    excludes: [..] string;
-    includes.allocator = temp;
-    excludes.allocator = temp;
-    for rule : split(include, cast(u8) #char ",",, temp) {
-        trimmed := trim(rule);
-        if trimmed then array_add(*includes, trimmed);
-    }
-    for rule : split(exclude, cast(u8) #char ",",, temp) {
-        trimmed := trim(rule);
-        if trimmed then array_add(*excludes, trimmed);
-    }
+    includes := parse_finder_file_filters(include);
+    excludes := parse_finder_file_filters(exclude);
 
-    for buffer_id : buffer_start_index .. buffer_end_index {
-        if task.request_id < finder.request.id  break;  // exit early if a newer request exists
-
-        // Search in buffer
-        buffer := *open_buffers[buffer_id];
-        if (buffer.deleted && !buffer.modified) || buffer.binary || buffer.internal  continue;  // do not search
-        if !should_include_buffer(buffer, includes) || should_exclude_buffer(buffer, excludes)  continue;
+    for buffer : array_view(buffer_ptrs_snapshot, buffer_start_index, buffer_end_index - buffer_start_index + 1) {
+        if search_task_is_stale(task) break;
 
         // Make sure the buffer contents doesn't change while we're scanning it
         lock(*buffer.content_lock);
         defer unlock(*buffer.content_lock);
 
+        // Search in buffer
+        if (buffer.deleted && !buffer.modified) || buffer.binary || buffer.internal  continue;  // do not search
+        path := ifx buffer.has_file then buffer.file.full_path else "";
+        if includes && !finder_path_matches_any(path, includes) continue;
+        if excludes &&  finder_path_matches_any(path, excludes) continue;
+
         // Sort key parts
-        dir_id_part:    u64 = (cast,trunc(u64) (buffer.file.project_dir_id + 1)) << 56;
-        buffer_id_part: u64 = (cast,trunc(u64) buffer_id)                        << 32;
-        if buffer.modified || buffer.modified_on_disk then dir_id_part = 0;  // make sure modified buffers are on top
-        buffer_sort_key: u64 = dir_id_part | buffer_id_part;
+        member_order := min(buffer.file.workspace_member_index.(int) + 2, 127);
+        member_part:    u64 = (cast,trunc(u64) member_order) << 56;
+        buffer_id_part: u64 = (cast,trunc(u64) (buffer_start_index + it_index))  << 32;
+        if buffer.modified || buffer.modified_on_disk then member_part = 0;  // make sure modified buffers are on top
+        buffer_sort_key: u64 = member_part | buffer_id_part;
 
         if regex_search {
-            find_all_using_regex(task, regex, buffer, buffer_id, buffer_sort_key);
+            find_all_using_regex(task, regex, buffer, buffer_sort_key);
         } else {
-            find_all(task, buffer, buffer_id, buffer_sort_key);
+            find_all(task, buffer, buffer_sort_key);
         }
 
-        if num_results >= MAX_RESULTS_PER_TASK { worker_limit_reached = true; break; }
+        if results.count == max_results break;
     }
 
     return .CONTINUE;  // we want to reuse this thread for future searches
 }
 
-should_include_buffer :: (buffer: Buffer, includes: [] string) -> bool {
-    if !includes return true;
-    return _buffer_matches_wildcards(buffer, includes);
+parse_finder_file_filters :: (text: string) -> [] Finder_File_Filter {  /* temp */
+    filters: [..] Finder_File_Filter;
+    filters.allocator = temp;
+
+    for rule : split(text, cast(u8) #char ",",, temp) {
+        pattern := trim(rule);
+        anchored_start := starts_with(pattern, #char "^");
+        anchored_end   := ends_with(pattern, #char "$");
+        if anchored_start then advance(*pattern);
+        if anchored_end   then pattern.count -= 1;
+        if !pattern continue;
+
+        if !anchored_start && !anchored_end && !contains_wildcards(pattern) {
+            array_add(*filters, .{ pattern = pattern, kind = .substring });
+            continue;
+        }
+
+        whole_path := contains(pattern, #char "/");
+        padding := ifx whole_path then "**" else "*";
+        prefix := ifx anchored_start then "" else padding;
+        suffix := ifx anchored_end   then "" else padding;
+        if prefix || suffix then pattern = tprint("%%%", prefix, pattern, suffix);
+
+        filter := array_add(*filters);
+        filter.pattern = pattern;
+        filter.kind = ifx whole_path then .full_path else .component;
+    }
+
+    return filters;
 }
 
-should_exclude_buffer :: inline (buffer: Buffer, excludes: [] string) -> bool {
-    if !excludes return false;
-    return _buffer_matches_wildcards(buffer, excludes);
-}
+finder_path_matches_any :: (path: string, filters: [] Finder_File_Filter) -> bool {
+    auto_release_temp();
+    path_chunks: [] string;
 
-_buffer_matches_wildcards :: (buffer: Buffer, wildcards: [] string) -> bool {
-    path := ifx buffer.has_file then buffer.file.full_path else "";  // defaulting to "" in case there's an all-catch wildcard
-    path_chunks := split(path, cast(u8) #char "/",, allocator = temp);
-
-    for wildcards {
-        if contains(it, cast(u8) #char "/") {
-            // Match whole path
-            if platform_path_begins_with(path, it) || path_wildcard_match(path, it) return true;
-        } else {
-            // Match partial path
-            for chunk : path_chunks {
-                if path_wildcard_match(chunk, it) return true;
-            }
+    for filter : filters {
+        if #complete filter.kind == {
+            case .substring;
+                if platform_path_contains(path, filter.pattern) return true;
+            case .full_path;
+                if path_wildcard_match(path, filter.pattern) return true;
+            case .component;
+                if !path_chunks then path_chunks = split(path, cast(u8) #char "/",, temp);
+                for chunk : path_chunks {
+                    if path_wildcard_match(chunk, filter.pattern) return true;
+                }
         }
     }
 
     return false;
 }
 
-find_all_using_regex :: (using task: *Search_Task, regex: re.Regexp, buffer: Buffer, buffer_id: s32, buffer_sort_key: u64) {
+find_all_using_regex :: (using task: *Search_Task, regex: re.Regexp, buffer: Buffer, buffer_sort_key: u64) {
     buffer_str := to_string(buffer.bytes);
 
     while true {
@@ -453,49 +565,60 @@ find_all_using_regex :: (using task: *Search_Task, regex: re.Regexp, buffer: Buf
         if count == 0 || starts_with(buffer_str, #char "\n") then advance_to_next_line(*buffer_str);  // some matches could be of 0 length, which is valid, skip to the next line in this case, because otherwise we could have to look at every byte and that takes too long
 
         // Valid result, add to the list
-        result := *results[num_results];
-        result.buffer_id    = buffer_id;
+        result := array_add(*results);
+        result.buffer_id    = xx buffer.id;
         result.match_offset = xx offset;
         result.match_count  = xx count;
 
         offset_part: u64 = (cast,trunc(u64) offset) << 0;
         result.sort_key = buffer_sort_key | offset_part;
 
-        num_results += 1;
-        if num_results >= MAX_RESULTS_PER_TASK { worker_limit_reached = true; break; }
+        if results.count == max_results break;
     }
 }
 
-find_all :: (using task: *Search_Task, buffer: Buffer, buffer_id: s32, buffer_sort_key: u64) {
+find_all :: (using task: *Search_Task, buffer: Buffer, buffer_sort_key: u64) {
     buffer_str := to_string(buffer.bytes);
     offset := 0;
+    end_of_starts := buffer_str.count - needle.count + 1;
 
-    while true {
-        if case_sensitive {
-            offset = inline bmh_find_index_from_left(buffer_str, needle, start_index = offset, skip_table, case_sensitive = true);
-        } else {
-            offset = inline bmh_find_index_from_left(buffer_str, needle, start_index = offset, skip_table, case_sensitive = false);
+    while offset < end_of_starts {
+        if search_task_is_stale(task) return;
+
+        batch_end := min(end_of_starts, offset + 64 * 1024);
+        scan_str := buffer_str;
+        scan_str.count = batch_end + needle.count - 1;
+
+        while offset < batch_end {
+            if case_sensitive {
+                offset = inline bmh_find_index_from_left(scan_str, needle, start_index = offset, skip_table, case_sensitive = true);
+            } else {
+                offset = inline bmh_find_index_from_left(scan_str, needle, start_index = offset, skip_table, case_sensitive = false);
+            }
+            if offset < 0 {
+                offset = batch_end;
+                break;
+            }
+            if whole_word && !is_whole_word(buffer_str, offset, needle.count) { offset += needle.count; continue; }
+
+            result := array_add(*results);
+            result.buffer_id    = xx buffer.id;
+            result.match_offset = xx offset;
+            result.match_count  = xx needle.count;
+
+            offset_part: u64 = (cast,trunc(u64) offset) << 0;
+            result.sort_key = buffer_sort_key | offset_part;
+
+            if results.count == max_results return;
+
+            offset += needle.count;
         }
-        if offset < 0 break;
-        if whole_word && !is_whole_word(buffer_str, offset, needle.count) { offset += needle.count; continue; }
-
-        result := *results[num_results];
-        result.buffer_id    = buffer_id;
-        result.match_offset = xx offset;
-        result.match_count  = xx needle.count;
-
-        offset_part: u64 = (cast,trunc(u64) offset) << 0;
-        result.sort_key = buffer_sort_key | offset_part;
-
-        num_results += 1;
-        if num_results >= MAX_RESULTS_PER_TASK { worker_limit_reached = true; break; }
-
-        offset += needle.count;
     }
 }
 
 reset_search_request :: (using request: *Search_Request, new_needle: string, new_include: string, new_exclude: string) {
-    id += 1;
+    atomic_store(*id, atomic_load(*id) + 1);
+
     for completed_tasks free_task(it);
     array_reset_keeping_memory(*completed_tasks);
 
@@ -509,7 +632,7 @@ reset_search_request :: (using request: *Search_Request, new_needle: string, new
     skip_table = bmh_prepare_skip_table(needle, case_sensitive);
     num_tasks_left = 0;
     in_progress = false;
-    finder.result_limit_reached = false;
+    preserve_result_position = false;
 }
 
 reset_results :: () {
@@ -521,13 +644,26 @@ reset_results :: () {
     scroll_y = 0;
     scroll_anim.target = 0;
     selected = 0;
+    selected_by_mouse = -1;
+    scroll_to_cursor = .no;
+}
+
+search_task_is_stale :: inline (task: *Search_Task) -> bool {
+    return task.request_id != atomic_load(*finder.request.id);
 }
 
 free_task :: (task: *Search_Task) {
+    found, index := array_find(outstanding_tasks, task);
+    assert(found);
+    array_unordered_remove_by_index(*outstanding_tasks, index);
+
     free(task.needle);
     free(task.include);
     free(task.exclude);
     array_free(task.skip_table);
+    array_free(task.results);
+    release_config_snapshot(task.config_snapshot);
+    end_buffer_snapshot_use();
     free(task);
 }
 
@@ -565,6 +701,8 @@ Finder :: struct {
     selected: s64;
     selected_by_mouse: s64 = -1;  // to remember which entry the left mouse button went down on. Do we need it?
     per_page := 10;
+    row_height: float;
+    viewport_height: float;
 
     scroll_y: s32;
     scroll_anim := #run Tween_Animation(s32).{ duration = 0.1, func = .lerp };
@@ -584,10 +722,15 @@ Finder :: struct {
 
 #scope_file
 
+Finder_File_Filter :: struct {
+    pattern: string;
+    kind: enum { substring; full_path; component; }
+}
+
 Search_Result :: struct {
     // Line numbers and boundaries will be calculated at draw time only for the visible entries
     // as they require doing an additional search in buffer.
-    buffer_id:    s32;
+    buffer_id:    Buffer_Id;
     match_offset: s32;
     match_count:  s32;
     sort_key:     u64;
@@ -604,6 +747,7 @@ Search_Request :: struct {
     exclude: string;
     skip_table: [256] s32;
     in_progress: bool;
+    preserve_result_position: bool;
     case_sensitive: bool;
     whole_word: bool;
     regex_search: bool;
@@ -621,15 +765,17 @@ Search_Task :: struct {
     regex_search: bool;
 
     // Will search in these buffers
-    buffer_start_index: s32;
-    buffer_end_index:   s32;
+    buffer_ptrs_snapshot: [] *Buffer;
+    buffer_start_index: s64;
+    buffer_end_index:   s64;
 
-    // To be filled by the worker thread
-    num_results: s64;
-    results: [MAX_RESULTS_PER_TASK] Search_Result;
-    worker_limit_reached: bool;
+    max_results: s64;
+    results: [..] Search_Result;  // filled by the worker thread
+
+    config_snapshot: *Config_Snapshot;
 }
+
+outstanding_tasks: [..] *Search_Task;
 
 thread_group: Thread_Group;
 
-MAX_RESULTS_PER_TASK :: 1000;

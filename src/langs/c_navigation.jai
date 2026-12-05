@@ -47,14 +47,15 @@ c_identifier_at :: (source: string, offset: s32, include_right_edge: bool)
     return name, tag, member;
 }
 
-find_c_definitions :: (origin_id: s64, name: string, tag: bool, position: s32)
+find_c_definitions :: (origin_id: Buffer_Id, name: string, tag: bool, position: s32)
                     -> [] Definition_Location /* temp */ {
     candidates: [..] Definition_Location;
     candidates.allocator = temp;
     best_rank := -1;
 
-    for * buffer, id : open_buffers {
+    for * buffer : open_buffers {
         if buffer.lang != .C || buffer.internal || buffer.binary continue;
+        id := buffer.id;
         same_file := id == origin_id;
         if !same_file && (!buffer.has_file || (buffer.deleted && !buffer.modified)) continue;
 

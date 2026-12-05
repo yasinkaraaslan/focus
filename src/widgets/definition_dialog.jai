@@ -9,7 +9,7 @@ go_to_definition :: (editor: *Editor, buffer: *Buffer) {
     }
 
     position := get_main_cursor(editor).pos;
-    include_right_edge := !config.settings.vim_mode || editor.vim.mode == .Insert;
+    include_right_edge := !context.config.settings.vim_mode || editor.vim.mode == .Insert;
     source := to_string(buffer.bytes);
     name: string;
     candidates: [] Definition_Location;
@@ -54,17 +54,17 @@ go_to_definition :: (editor: *Editor, buffer: *Buffer) {
 }
 
 Definition_Location :: struct {
-    buffer_id: s64;
+    buffer_id: Buffer_Id;
     offset: s32;
     revision: u64;
     lang: Buffer.Lang;
 }
 
-find_jai_definitions :: (origin_id: s64, name: string, position: s32) -> [] Definition_Location /* temp */ {
+find_jai_definitions :: (origin_id: Buffer_Id, name: string, position: s32) -> [] Definition_Location /* temp */ {
     candidates: [..] Definition_Location;
     candidates.allocator = temp;
 
-    origin := *open_buffers[origin_id];
+    origin := get_buffer(origin_id);
     refresh_jai_definition_index(origin);
 
     // The nearest visible lexical scope wins. Keep all declarations in that
@@ -89,7 +89,8 @@ find_jai_definitions :: (origin_id: s64, name: string, position: s32) -> [] Defi
     if candidates return candidates;
 
     add_jai_file_definitions(*candidates, origin_id, name);
-    for * buffer, id : open_buffers {
+    for * buffer : open_buffers {
+        id := buffer.id;
         if id == origin_id || buffer.lang != .Jai || !buffer.has_file || buffer.internal || buffer.binary continue;
         if buffer.deleted && !buffer.modified continue;
         refresh_jai_definition_index(buffer);
@@ -124,8 +125,8 @@ deinit_definition_dialog :: () {
 
 #scope_file
 
-add_jai_file_definitions :: (candidates: *[..] Definition_Location, id: s64, name: string, only_private := false) {
-    buffer := *open_buffers[id];
+add_jai_file_definitions :: (candidates: *[..] Definition_Location, id: Buffer_Id, name: string, only_private := false) {
+    buffer := get_buffer(id);
 
     for declaration : buffer.jai_definitions.symbols {
         if declaration.scope || declaration.file_private != only_private continue;
@@ -135,9 +136,9 @@ add_jai_file_definitions :: (candidates: *[..] Definition_Location, id: s64, nam
 }
 
 definition_location_is_current :: (location: Definition_Location) -> bool {
-    if location.buffer_id < 0 || location.buffer_id >= open_buffers.count return false;
+    found, buffer := find_buffer(location.buffer_id);
+    if !found return false;
 
-    buffer := *open_buffers[location.buffer_id];
     return buffer.lang == location.lang && buffer.content_revision == location.revision &&
            (!buffer.deleted || buffer.modified);
 }
@@ -147,7 +148,7 @@ refresh_definition_entries :: (filter: Fuzzy_Filter) {
     for location, i : candidates {
         if !definition_location_is_current(location) continue;
 
-        buffer := *open_buffers[location.buffer_id];
+        buffer := get_buffer(location.buffer_id);
         if buffer.dirty then rescan_for_lines(buffer);
 
         line := offset_to_real_line(buffer, location.offset);
@@ -159,7 +160,7 @@ refresh_definition_entries :: (filter: Fuzzy_Filter) {
         }
         name := tprint("%:%  •  %", path, line + 1, signature);
 
-        score, highlights := fuzzy_match(name, filter);
+        score, _, highlights := fuzzy_match(name, filter, want_highlights = true);
         if score <= 0 && filter.full_string continue;
 
         entry := array_add(*filtered);
@@ -193,12 +194,12 @@ jump_to_definition :: (location: Definition_Location, placement: Editor_Placemen
     origin_cursor := get_main_cursor(origin);
     if placement == .in_place && location.buffer_id == origin.buffer_id && location.offset == origin_cursor.pos return;
 
-    if config.settings.vim_mode && origin.vim.mode == .Insert then new_edit_group(origin_buffer, origin);
+    if context.config.settings.vim_mode && origin.vim.mode == .Insert then new_edit_group(origin_buffer, origin);
 
     if location.buffer_id != origin.buffer_id || placement != .in_place {
         editors_open_buffer(location.buffer_id, placement);
         target_id := get_active_editor_id();
-        if target_id < 0 || open_editors[target_id].buffer_id != location.buffer_id return;
+        if target_id < 0 || get_editor(target_id).buffer_id != location.buffer_id return;
         if target_id == origin_id && placement != .in_place return;
     }
 
@@ -214,7 +215,7 @@ jump_to_definition :: (location: Definition_Location, placement: Editor_Placemen
 
     vim_reset_to_normal(editor, buffer, preserve_cursor = true);
 
-    history_reset_last_seen_cursor();
+    history_sync_last_seen_cursor(editor.id, cursor.*);
     editor.cursor_moved = true;
     editor.refresh_selection = true;
     editor.scroll_to_cursor = .yes;

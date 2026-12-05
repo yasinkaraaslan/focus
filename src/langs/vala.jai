@@ -1,4 +1,4 @@
-tokenize_vala :: (using buffer: *Buffer, start_offset := -1, count := -1) -> [] Buffer_Region {
+tokenize_vala :: (using buffer: *Buffer_Data, start_offset := -1, count := -1) -> [] Buffer_Region {
     tokenizer := get_tokenizer(buffer);
     if start_offset >= 0 {
         start := clamp(start_offset, 0, bytes.count);

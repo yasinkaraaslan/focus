@@ -14,7 +14,7 @@ focus_pattern_matches :: (path: string, fp: File_Pattern) -> bool {
     if begins_with(fp.pattern, "./") {
         relative_pattern := fp;
         relative_pattern.pattern = advance(fp.pattern, 2);
-        for member : config.workspace.members {
+        for member : context.config.workspace.members {
             if !filter_path_within(path, member) continue;
             relative := trim_left(advance(path, member.count), "/");
             if path_pattern_match(relative, relative_pattern) return true;
@@ -51,22 +51,22 @@ evaluate_file_filter :: (input: string, is_dir := false) -> Filter_Result {
     path := input;
     #if OS == .WINDOWS { path = to_lower_copy(path,, temp); }
 
-    for fp : config.workspace.allow {
+    for fp : context.config.workspace.allow {
         if focus_pattern_matches(path, fp) return .{false, true, .ALLOW, fp.source, fp.line};
     }
-    if config.workspace.include {
+    if context.config.workspace.include {
         included := false;
-        for fp : config.workspace.include {
+        for fp : context.config.workspace.include {
             if focus_pattern_matches(path, fp) { included = true; break; }
         }
         if !included return .{ignored = true, reason = .OUTSIDE_INCLUDE};
     }
 
-    for fp : config.workspace.ignore {
+    for fp : context.config.workspace.ignore {
         if focus_pattern_matches_path_or_parent(path, fp) return .{true, false, .IGNORE, fp.source, fp.line};
     }
     if temp_dir && filter_path_within(path, temp_dir) return .{ignored = true, reason = .TEMPORARY};
-    if config.settings.respect_gitignore return git_ignore_result(path, is_dir);
+    if context.config.settings.respect_gitignore return git_ignore_result(path, is_dir);
     return .{};
 }
 
@@ -81,7 +81,7 @@ filter_path_within :: (path: string, dir: string) -> bool {
 // that a pattern cannot match a descendant. Unanchored patterns remain broad.
 focus_pattern_may_match_descendant :: (dir: string, fp: File_Pattern) -> bool {
     if begins_with(fp.pattern, "./") {
-        for member : config.workspace.members {
+        for member : context.config.workspace.members {
             expanded := fp;
             expanded.pattern = tprint("%/%", trim_right(member, "/"), advance(fp.pattern, 2));
             if focus_pattern_may_match_descendant(dir, expanded) return true;
@@ -105,22 +105,22 @@ filter_should_descend :: (input: string) -> bool {
     dir := input;
     #if OS == .WINDOWS { dir = to_lower_copy(dir,, temp); }
 
-    for fp : config.workspace.allow {
+    for fp : context.config.workspace.allow {
         if focus_pattern_may_match_descendant(dir, fp) return true;
     }
-    if config.workspace.include {
+    if context.config.workspace.include {
         reachable := false;
-        for fp : config.workspace.include {
+        for fp : context.config.workspace.include {
             if focus_pattern_may_match_descendant(dir, fp) { reachable = true; break; }
         }
         if !reachable return false;
     }
 
-    for fp : config.workspace.ignore {
+    for fp : context.config.workspace.ignore {
         if focus_pattern_matches_path_or_parent(dir, fp) return false;
     }
     if temp_dir && filter_path_within(dir, temp_dir) return false;
-    if config.settings.respect_gitignore return !git_ignore_result(dir, true).ignored;
+    if context.config.settings.respect_gitignore return !git_ignore_result(dir, true).ignored;
     return true;
 }
 
@@ -429,7 +429,7 @@ git_scope_for_directory :: (dir: string) -> string {
     }
     // Overlapping roots share the outermost workspace ignore context.
     scope := dir;
-    for member : config.workspace.members {
+    for member : context.config.workspace.members {
         if filter_path_within(dir, member) && member.count < scope.count scope = member;
     }
     return scope;
@@ -466,8 +466,8 @@ git_ignore_result :: (path: string, is_dir: bool) -> Filter_Result {
 // Register ancestor directories, including missing .gitignore files, so that
 // creation and deletion above a workspace root are observed as well as edits.
 watch_ancestor_gitignore_files :: () {
-    if !config.settings.respect_gitignore return;
-    for member : config.workspace.members {
+    if !context.config.settings.respect_gitignore return;
+    for member : context.config.workspace.members {
         dir := member;
         if !is_directory(dir) dir = filter_parent_directory(dir);
         scope := git_scope_for_directory(dir);
@@ -484,10 +484,10 @@ watch_ancestor_gitignore_files :: () {
 }
 
 is_file_filter_control_path :: (path: string) -> bool {
-    if !config.settings.respect_gitignore return false;
+    if !context.config.settings.respect_gitignore return false;
     name := filter_basename(path);
     if !platform_path_equals(name, ".gitignore") && !platform_path_equals(name, ".git") return false;
-    for member : config.workspace.members {
+    for member : context.config.workspace.members {
         root := member;
         if !is_directory(root) root = filter_parent_directory(root);
         if filter_path_within(path, root) return true;
@@ -498,9 +498,9 @@ is_file_filter_control_path :: (path: string) -> bool {
 }
 
 file_filter_directory_change :: (change: File_Change) -> bool {
-    if !config.settings.respect_gitignore return false;
+    if !context.config.settings.respect_gitignore return false;
     relevant := false;
-    for member : config.workspace.members {
+    for member : context.config.workspace.members {
         if filter_path_within(change.full_path, member) || filter_path_within(member, change.full_path) { relevant = true; break; }
     }
     if !relevant return false;

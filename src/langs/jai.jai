@@ -1,4 +1,4 @@
-tokenize_jai :: (using buffer: *Buffer, start_offset := -1, count := -1) -> [] Buffer_Region {
+tokenize_jai :: (using buffer: *Buffer_Data, start_offset := -1, count := -1) -> [] Buffer_Region {
     tokenizer := get_jai_tokenizer(buffer, start_offset, count);
 
     start_scope(*tokenizer, tokenizer.t - tokenizer.buf.data, .scope_export);
@@ -31,7 +31,7 @@ tokenize_jai :: (using buffer: *Buffer, start_offset := -1, count := -1) -> [] B
             if token.type == .comment || token.type == .multiline_comment {
                 // Highlight words in comments
                 comment_str  := cast(string) to_view(buffer.bytes, token.start, token.len);
-                output_words := find_whole_words(*config.comment_words_automaton, comment_str);
+                output_words := find_whole_words(*context.config.comment_words_automaton, comment_str);
                 for output_words  memset(buffer.tokens.data + token.start + it.offset, cast(u8) it.token_type, it.len);
             }
         } else {
@@ -83,7 +83,7 @@ tokenize_jai :: (using buffer: *Buffer, start_offset := -1, count := -1) -> [] B
     return tokenizer.regions;
 }
 
-tokenize_jai_for_indentation :: (buffer: *Buffer) -> [] Indentation_Token /* temp */ {
+tokenize_jai_for_indentation :: (buffer: *Buffer_Data) -> [] Indentation_Token /* temp */ {
     tokens: [..] Indentation_Token;
     tokens.allocator = temp;
 
@@ -207,7 +207,7 @@ next_jai_source_token :: (using tokenizer: *Jai_Tokenizer, $for_definitions := f
 
 // We're using a separate tokenizer here because we have to keep track of last 2 tokens in many places
 // and we can't use a global variable for that because of threading
-get_jai_tokenizer :: (using buffer: *Buffer, start_offset := -1, count := -1) -> Jai_Tokenizer {
+get_jai_tokenizer :: (using buffer: *Buffer_Data, start_offset := -1, count := -1) -> Jai_Tokenizer {
     tokenizer := get_jai_tokenizer(to_string(bytes));
 
     if start_offset >= 0 {
@@ -232,7 +232,7 @@ set_token_len :: (using tokenizer: *Jai_Tokenizer, token: *Token) #expand {
     token.len = cast(s32) (t - start_t);
 }
 
-highlight :: (tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer) #expand {
+highlight :: (tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer_Data) #expand {
     tokenizer.last_token = token.*;
     memset(buffer.tokens.data + token.start, xx token.type, token.len);
 }
@@ -258,7 +258,7 @@ maybe_mark_as_keyword :: inline (token: *Token, identifier_str: string) -> is_ke
     return false;
 }
 
-parse_identifier_or_keyword :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer) {
+parse_identifier_or_keyword :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer_Data) {
     token.type = .identifier;
 
     identifier_str := read_jai_identifier_string(tokenizer);
@@ -269,7 +269,7 @@ parse_identifier_or_keyword :: (using tokenizer: *Jai_Tokenizer, token: *Token, 
     if !is_keyword return;
 
     // Check if we can check for modifiers
-    if !array_find(Keyword.[.kw_using, .kw_cast, .kw_xx, .kw_push_context], token.keyword) return;
+    if !array_find(Keyword.[.kw_using, .kw_cast, .kw_xx, .kw_push_context, .kw_return, .kw_defer], token.keyword) return;
 
     // Check for modifiers
     while true {
@@ -296,6 +296,8 @@ parse_identifier_or_keyword :: (using tokenizer: *Jai_Tokenizer, token: *Token, 
             case .kw_cast;          is_modifier = array_find(string.["no_check", "trunc", "force"], modifier_str);
             case .kw_xx;            is_modifier = array_find(string.["no_check", "trunc", "force"], modifier_str);
             case .kw_push_context;  is_modifier = array_find(string.["defer_pop"], modifier_str);
+            case .kw_return;        is_modifier = array_find(string.["invoker"], modifier_str);
+            case .kw_defer;         is_modifier = array_find(string.["scope"], modifier_str);
         }
 
         if is_modifier {
@@ -310,7 +312,7 @@ parse_identifier_or_keyword :: (using tokenizer: *Jai_Tokenizer, token: *Token, 
     }
 }
 
-parse_identifier_keyword_or_function :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer) {
+parse_identifier_keyword_or_function :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer_Data) {
     parse_identifier_or_keyword(tokenizer, token, buffer);
     defer highlight(tokenizer, token, buffer);
 
@@ -378,7 +380,7 @@ parse_identifier_keyword_or_function :: (using tokenizer: *Jai_Tokenizer, token:
     }
 }
 
-parse_number :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer, $do_highlighting := true) {
+parse_number :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer_Data, $do_highlighting := true) {
     token.type = .number;
 
     if t >= max_t {
@@ -444,7 +446,7 @@ parse_number :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer
     set_token_len(tokenizer, token);
 }
 
-parse_directive :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer, $do_highlighting := true, $for_definitions := false) {
+parse_directive :: (using tokenizer: *Jai_Tokenizer, token: *Token, buffer: *Buffer_Data, $do_highlighting := true, $for_definitions := false) {
     token.type = .identifier;
 
     {
@@ -789,7 +791,7 @@ KEYWORDS :: string.[
 
 TYPE_KEYWORDS :: string.[
     "__reg", "bool", "float", "float32", "float64", "int", "reg", "s16", "s32", "s64", "s8", "string",
-    "u16", "u32", "u64", "u8", "void", "v128", "Any", "Code", "Type",
+    "u16", "u32", "u64", "u8", "void", "v128", "Any", "Code", "Type", "Scope",
 ];
 
 VALUE_KEYWORDS :: string.[
@@ -803,11 +805,11 @@ DIRECTIVES :: string.[
     "if", "ifx", "import", "insert", "insert_internal", "intrinsic", "line", "load",
     "location", "modify", "module_parameters", "must", "no_abc", "no_aoc", "no_alias", "no_context", "no_padding", "no_reset",
     "overlay", "place", "placeholder", "poke_name", "procedure_of_call", "program_export", "run", "runtime_support",
-    "scope_export", "scope_file", "scope_module", "specified", "string", "symmetric", "this", "through", "type",
-    "type_info_no_size_complaint", "type_info_none", "type_info_procedures_are_void_pointers",
+    "specified", "string", "symmetric", "this", "through",
+    "type", "type_info_no_size_complaint", "type_info_none", "type_info_procedures_are_void_pointers",
     "compile_time", "no_debug", "procedure_name", "discard", "entry_point", "Context", "exists",
-    // temporary:
-    "v2",
+    "scope_export", "scope_file", "scope_module", "scope_current", "scope_ident", "scope_arguments", "scope_returns",
+    "scope_constants", "scope_body", "scope_parent", "scope_caller", "scope_make", "scope_bind",
 ];
 
 #insert -> string {

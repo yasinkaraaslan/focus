@@ -1,10 +1,10 @@
-MIN_COMPILER_VERSION :: Version_Info.{ major = 0, minor = 2, micro = 29 };
-MAX_COMPILER_VERSION :: Version_Info.{ major = 0, minor = 2, micro = 99 };
+MIN_COMPILER_VERSION :: Version_Info.{ major = 0, minor = 3, micro = 1  };
+MAX_COMPILER_VERSION :: Version_Info.{ major = 0, minor = 3, micro = 99 };
 
 VERSION      :: #run -> string {
     result, revision := run_command("git", "rev-parse", "--short", "HEAD", capture_and_return_output = true);
-    if revision return sprint("0.3.8-%", trim(revision));
-    return "0.3.8-dev";
+    if revision return sprint("0.3.9-%", trim(revision));
+    return "0.3.9-dev";
 }
 RELEASE_DATE :: #run -> string {
     current_time := to_calendar(current_time_consensus());
@@ -12,8 +12,8 @@ RELEASE_DATE :: #run -> string {
 }
 
 // // NOTE: Uncomment when releasing, comment out when not releasing
-// VERSION :: "0.3.8";
-// RELEASE_DATE :: "27 February 2025";
+// VERSION :: "0.3.9";
+// RELEASE_DATE :: "28 November 2026";
 
 #run,stallable build();
 
@@ -22,7 +22,7 @@ build :: () {
 
     options := get_build_options();
     options.minimum_os_version = .{10, 13};
-    options.temporary_storage_size = 1048576;  // 1 MB per thread
+    options.temporary_storage_size = 4 * 1024 * 1024;  // for the main thread
     args := options.compile_time_command_line;
 
     import_path: [..] string;
@@ -220,21 +220,21 @@ check_compiler_version :: () {
     min_version_str := tprint("%.%.%", MIN_COMPILER_VERSION.major, MIN_COMPILER_VERSION.minor, MIN_COMPILER_VERSION.micro);
     max_version_str := tprint("%.%.%", MAX_COMPILER_VERSION.major, MAX_COMPILER_VERSION.minor, MAX_COMPILER_VERSION.micro);
 
-    if version_info.major < MIN_COMPILER_VERSION.major ||
-       version_info.minor < MIN_COMPILER_VERSION.minor ||
-       version_info.micro < MIN_COMPILER_VERSION.micro
-    {
+    if version_less(version_info, MIN_COMPILER_VERSION) {
         error := tprint("Compiler version '%' is below the minimum required version '%'", version_str, min_version_str);
         compiler_report(error);
     }
 
-    if version_info.major > MAX_COMPILER_VERSION.major ||
-       version_info.minor > MAX_COMPILER_VERSION.minor ||
-       version_info.micro > MAX_COMPILER_VERSION.micro
-    {
+    if version_less(MAX_COMPILER_VERSION, version_info) {
         error := tprint("Compiler version '%' is above the maximum supported version '%'", version_str, max_version_str);
         compiler_report(error);
     }
+}
+
+version_less :: (a: Version_Info, b: Version_Info) -> bool {
+    if a.major != b.major return a.major < b.major;
+    if a.minor != b.minor return a.minor < b.minor;
+    return a.micro < b.micro;
 }
 
 register_settings_members :: (settings: *Type_Info_Struct, code_struct: *Code_Struct) {

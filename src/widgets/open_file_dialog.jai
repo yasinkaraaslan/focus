@@ -1,6 +1,8 @@
 open_file_dialog_handle_event :: (event: Input.Event) -> handled: bool {
     using open_file_dialog;
 
+    open_file_dialog_maybe_refresh_entries();
+
     if event.type == .KEYBOARD && event.key_pressed {
         action := map_event_to_action(event, Action_Open_File_Dialog);
         if action == {
@@ -75,19 +77,63 @@ deinit_open_file_dialog :: () {
     array_reset(*entries.filtered,, allocator = Allocator.{ proc = flat_pool_allocator_proc, data = *memory_pool });
 }
 
-open_file_dialog_maybe_refresh_entries :: inline () {
-    if !open_file_dialog.should_refresh_entries return;
-    refresh_entries(clear_input = false);
-    open_file_dialog.should_refresh_entries = false;
+open_file_dialog_maybe_refresh_entries :: () {
+    using open_file_dialog;
+    if !should_refresh_entries return;
+
+    // Remember selected entries to preserve them
+    old_selected_index := entries.selected;
+    old_selected_entry := remember_entry(old_selected_index);
+    old_pressed_entry  := remember_entry(entries.selected_by_mouse);
+
+    rebuild_entries();
+
+    filtered := entries.filtered;
+    entries.selected = clamp(old_selected_index, 0, filtered.count - 1);
+
+    // Try to preserve the old selected entry
+    if old_selected_entry.type != .nothing && !entry_matches(*old_selected_entry, *filtered[entries.selected]) {
+        for * entry : filtered {
+            if entry_matches(*old_selected_entry, entry) {
+                entries.selected = it_index;
+                break;
+            }
+        }
+    }
+
+    // Try to preserve viewport position
+    if entries.selected != old_selected_index {
+        old_y := old_selected_index * entries.row_height - entries.scroll_y;
+        if old_y < entries.viewport_height && old_y + entries.row_height > 0 {
+            delta := cast(s32) ((entries.selected - old_selected_index) * entries.row_height);
+            entries.scroll_y += delta;
+            entries.scroll_anim.start  += delta;
+            entries.scroll_anim.target += delta;
+        }
+    }
+
+    pressed := entries.selected_by_mouse;
+    if pressed >= 0 && (pressed >= filtered.count || !entry_matches(*old_pressed_entry, *filtered[pressed])) {
+        entries.selected_by_mouse = -1;  // drop the selected by mouse index only if we lost it
+    }
 }
 
-show_open_file_dialog :: (mode: Open_File_Dialog.Mode, buffer_id_to_save: s64 = -1, triggered_by: Deferred_Action_Id = -1, from_root := false) {
-    if !from_root {
-        // Derive the path chunks from the current open file
+show_open_file_dialog :: (mode: Open_File_Dialog.Mode, buffer_id_to_save: Buffer_Id = -1, triggered_by: Deferred_Action_Id = -1, from_root := false) {
+    if from_root {
+        clear_path_chunks();
+    } else if mode == .save || mode == .move {
+        source := get_buffer(buffer_id_to_save);
+        if !source.has_file || !source.file.full_path {
+            _, source = find_buffer(editors.last_file_backed_buffer_id);
+        }
+        if source && source.has_file && source.file.full_path {
+            set_path_chunks_from_file(source.file.full_path);
+        } else {
+            clear_path_chunks();
+        }
+    } else {
         editor, buffer := get_visible_editor_and_buffer();
         if active_global_widget == .editors && buffer && buffer.has_file then set_path_chunks_from_file(buffer.file.full_path);
-    } else {
-        clear_path_chunks();
     }
 
     active_global_widget = .open_file_dialog;
@@ -234,6 +280,55 @@ open_file_dialog_maybe_expand :: () {
     redraw_requested = true;
 }
 
+open_file_dialog_invalidate_file :: (path: string) {
+    using open_file_dialog;
+    if active_global_widget != .open_file_dialog || should_refresh_entries return;
+
+    if mode == .search || mode == .open_editors {
+        should_refresh_entries = true;
+        return;
+    }
+
+    if !path || !path_chunks return;
+
+    push_allocator(temp);
+    should_refresh_entries = platform_path_equals(get_parent_dir_path(path), get_current_folder_path());
+}
+
+open_file_dialog_invalidate_buffer :: inline (buffer: Buffer) {
+    if buffer.internal return;
+    open_file_dialog_invalidate_file(ifx buffer.has_file then buffer.file.full_path else "");
+}
+
+open_file_dialog_invalidate_directory :: (changes: [] File_Change) {
+    using open_file_dialog;
+    if active_global_widget != .open_file_dialog || should_refresh_entries return;
+    if mode == .search || mode == .open_editors || !path_chunks return;
+
+    push_allocator(temp);
+    folder := get_current_folder_path();
+    for change : changes {
+        path := trim_right(change.full_path, "/");
+        if !path then path = change.full_path;
+
+        if (change.events & (.ADDED | .REMOVED | .MOVED)) && platform_path_equals(get_parent_dir_path(path), folder) {
+            should_refresh_entries = true;
+            return;
+        }
+        if (change.events & (.REMOVED | .MOVED | .SCAN_CHILDREN)) && path_is_within_other_path(folder, path) {
+            should_refresh_entries = true;
+            return;
+        }
+    }
+}
+
+construct_open_file_dialog_filter :: (query: string) -> Fuzzy_Filter {
+    case_sensitive := open_file_dialog.mode == .search &&
+                      context.config.settings.search_is_case_sensitive_when_uppercase_present &&
+                      contains_uppercase_ascii(query);
+    return construct_fuzzy_filter(query, multi_chunk_search = true, case_sensitive = case_sensitive);
+}
+
 
 #scope_file
 
@@ -257,9 +352,9 @@ maybe_close_file_under_cursor :: () {
 
     buffer_id  := entries.filtered[entries.selected].buffer_id;
 
-    for editor, editor_id : open_editors {
+    for editor : open_editors {
         if editor.buffer_id != buffer_id continue;
-        defer_action_close_editor(editor_id);
+        defer_action_close_editor(editor.id);
     }
 
     refresh_entries(clear_input = false);
@@ -299,9 +394,9 @@ set_path_chunks_from_file :: (file_path: string) {
 
     parent_dir := get_parent_dir_path(file_path);
 
-    is_project_dir, project_dir := dir_is_within_project(parent_dir);
+    is_project_dir, project_dir := path_is_within_project(parent_dir);
     if is_project_dir {
-        root_dir = copy_string(project_dir.path);  // leak
+        root_dir = project_dir.path;
         array_add(*path_chunks, copy_string(project_dir.name));
     } else {
         #if OS != .WINDOWS then array_add(*path_chunks, copy_string("/"));
@@ -311,13 +406,14 @@ set_path_chunks_from_file :: (file_path: string) {
     advance(*parent_dir, project_dir.path.count);
 
     for chunk : split(parent_dir, cast(u8) #char "/",, allocator = temp) {
-        trimmed := trim(chunk);
-        if !trimmed continue;
-        array_add(*path_chunks, copy_string(trimmed));
+        if !chunk continue;
+        array_add(*path_chunks, copy_string(chunk));
     }
 }
 
 clear_path_chunks :: () {
+    open_file_dialog.root_dir = "";
+
     for open_file_dialog.path_chunks free(it);
     array_reset(*open_file_dialog.path_chunks);
 }
@@ -325,8 +421,20 @@ clear_path_chunks :: () {
 refresh_entries :: (clear_input := true) {
     using open_file_dialog;
 
-    // Do it before pushing the pool allocator because the input uses use the global heap
     if clear_input then text_input_fully_clear(*input);
+
+    scroll_to_cursor = .snap;
+    entries.scroll_y = 0;
+    entries.scroll_anim.target = 0;
+    entries.selected = 0;
+    entries.selected_by_mouse = -1;
+
+    rebuild_entries();
+}
+
+rebuild_entries :: () {
+    using open_file_dialog;
+    should_refresh_entries = false;
 
     entries_allocator := Allocator.{ proc = flat_pool_allocator_proc, data = *memory_pool };
     push_allocator(entries_allocator);
@@ -337,58 +445,73 @@ refresh_entries :: (clear_input := true) {
     // It also means we will always have the most recent contents of the dir and can use the memory pool
     scan_current_folder();
 
-    scroll_to_cursor = .snap;
-    entries.scroll_y = 0;
-    entries.selected = 0;
     array_reset(*entries.filtered);
 
     // This bit will be set when we want to make sure an entry appears on top
     top_priority_bit: u64 = 1 << 62;  // NOT the topmost bit because we'll be converting to s64 later
 
-    maybe_add_a_buffer_entry :: (buffer: Buffer, buffer_id: s64) #expand {
+    query  := to_string(input.text);
+    filter := construct_open_file_dialog_filter(query);
+    use_search_score := mode == .search && filter.chunks.count > 0 &&
+                        find_index_from_left(query, #char "/")  < 0 &&
+                        find_index_from_left(query, #char "\\") < 0;
+
+    maybe_add_a_buffer_entry :: (buffer: Buffer) #expand {
         // @MEMORY SAFETY: if we ever delete buffers from open_buffers and free memory, this will have to copy everything!
         if (buffer.deleted && !buffer.modified) || buffer.internal continue;
 
         buffer_name := get_buffer_name(buffer);
-        name_score, name_highlights, exact_match := fuzzy_match(buffer_name,      filter);
-        path_score, path_highlights              := fuzzy_match(buffer.file.path, filter, only_exact=exact_match);
-        score := 200 * name_score + path_score;  // name score is much more important
-        if score <= 0 && filter.full_string continue;
+        score: s32;
+        search_score: Search_Score;
+        if use_search_score {
+            search_score = get_search_score(buffer_name, buffer.file.path, filter);
+            if search_score.priority_sum == 0 continue;
+        } else {
+            name_score, exact_match := fuzzy_match(buffer_name, filter);
+            path_score              := fuzzy_match(buffer.file.path, filter, only_exact = exact_match);
+            score = 200 * name_score + path_score;
+            if score <= 0 && filter.full_string continue;
+        }
 
         entry := array_add(*entries.filtered);
-        entry.buffer_id = buffer_id;
+        entry.buffer_id = buffer.id;
         entry.file = buffer.file;
         entry.entry_name = buffer_name;
         if !buffer.has_file {
             entry.entry_name = copy_string(buffer_name);
             entry.icon = Icon.text;
         }
-        entry.name_highlights = name_highlights;
-        entry.path_highlights = path_highlights;
+
+        if buffer.modified          then entry.flags |= .MODIFIED;
+        if buffer.modified_on_disk  then entry.flags |= .MODIFIED_ON_DISK;
+
+        if use_search_score {
+            entry.search_score = search_score;
+            continue;
+        }
 
         // Sort open editors on top
         // @speed: could become slow if too many open buffers
-        _, most_recent_buffer_index := array_find(most_recent_buffers, buffer_id);
+        _, most_recent_buffer_index := array_find(most_recent_buffers, buffer.id);
         if most_recent_buffer_index >= 0 {
             most_recent_buffer_index = most_recent_buffers.count - most_recent_buffer_index;
         } else {
             most_recent_buffer_index = 0;
         }
 
+        member_order := min(buffer.file.workspace_member_index.(int) + 1, 63);
+
         score_part:      u64 = (cast,trunc(u64) score)                              << 32;
-        dir_id_part:     u64 = (cast,trunc(u64) (63 - buffer.file.project_dir_id))  << 24;
+        member_part:     u64 = (cast,trunc(u64) (63 - member_order))                << 24;
         length_part:     u64 = (cast,trunc(u64) (400 - buffer_name.count))          << 16;
         // TODO: put it after score but before other things
         opened_part:     u64 = (cast,trunc(u64) (most_recent_buffer_index + 1))     <<  0;
 
         if !filter.full_string then length_part = 0;  // don't sort by length when no filtering is applied
-        entry.sort_key = dir_id_part | score_part | length_part | opened_part;
+        entry.sort_key = member_part | score_part | length_part | opened_part;
 
-        if buffer.modified         then { entry.flags |= .MODIFIED;         entry.sort_key |= top_priority_bit; }
-        if buffer.modified_on_disk then { entry.flags |= .MODIFIED_ON_DISK; entry.sort_key |= top_priority_bit; }
+        if buffer.modified || buffer.modified_on_disk then entry.sort_key |= top_priority_bit;
     }
-
-    filter := construct_fuzzy_filter(to_string(input.text), multi_chunk_search = true);
 
     if #complete mode == {
         case .save; #through;
@@ -396,51 +519,54 @@ refresh_entries :: (clear_input := true) {
         case .navigate;
             if !path_chunks {
                 // Display project dirs and drives
-                for project_dirs {
-                    score, name_highlights := fuzzy_match(it.name, filter);
-                    if score <= 0 && filter.full_string continue;
-                    if filter.full_string then score -= xx it.name.count;  // prefer shorter name all other things being equal
+                next_dir_order  := workspace_members.count;
+                next_file_order := workspace_members.count;
+
+                for workspace_members {
+                    if it.is_directory then next_file_order -= 1;
+                }
+
+                for member, member_index : workspace_members {
+                    member_order: int;
+                    if member.is_directory {
+                        member_order = next_dir_order;
+                        next_dir_order -= 1;
+                    } else {
+                        member_order = next_file_order;
+                        next_file_order -= 1;
+                    }
+
+                    score := fuzzy_match(member.name, filter);
+                    if score <=0 && filter.full_string continue;
+                    if filter.full_string then score -= xx member.name.count;
 
                     entry := array_add(*entries.filtered);
-                    entry.type = .project_dir;
-                    entry.full_path = it.path;
-                    entry.name = it.name;
-                    entry.entry_name = it.name;
-                    entry.path = it.path;
-                    entry.icon = .folder;
-                    entry.project_dir_id = xx (it_index + 1);
-                    entry.name_highlights = name_highlights;
-                    entry.path_highlights = NewArray(entry.path.count, bool);
+                    entry.full_path = member.path;
+                    entry.name = member.name;
+                    entry.entry_name = member.name;
+                    entry.workspace_member_index = member_index.(s16);
 
-                    dir_id_part: u64 = (cast,trunc(u64) (127 - entry.project_dir_id)) << 56;
-                    score_part:  u64 = (cast,trunc(u64) score)                        << 16;
-                    entry.sort_key = dir_id_part | score_part;
+                    if member.is_directory {
+                        entry.type = .project_dir;
+                        entry.path = member.path;
+                        entry.icon = .folder;
+                    } else {
+                        path, _, extension := path_decomp(member.path);
+                        entry.type = .file;
+                        entry.path = trim_right(path, "/");
+                        entry.icon = get_file_icon(member.name, extension);
+                    }
+
+                    // Leave bits 16 .. 46 for the nonnegative s32 score
+                    member_part: u64 = (cast,trunc(u64) member_order)  << 47;
+                    score_part:  u64 = (cast,trunc(u64) max(score, 0)) << 16;
+                    entry.sort_key = member_part | score_part;
                 }
-                for project_files {
-                    path, _, extension, name := path_decomp(it);
-                    score, name_highlights := fuzzy_match(name, filter);
-                    if score <= 0 && filter.full_string continue;
-                    if filter.full_string then score -= xx name.count;  // prefer shorter name all other things being equal
 
-                    entry := array_add(*entries.filtered);
-                    entry.type = .file;
-                    entry.full_path = it;
-                    entry.name = name;
-                    entry.entry_name = name;
-                    entry.path = trim_right(path, "/");
-                    entry.icon = get_file_icon(name, extension);
-                    entry.project_dir_id = xx (it_index + 1 + project_dirs.count);
-                    entry.name_highlights = name_highlights;
-                    entry.path_highlights = NewArray(entry.path.count, bool);
-
-                    dir_id_part: u64 = (cast,trunc(u64) (127 - entry.project_dir_id)) << 56;
-                    score_part:  u64 = (cast,trunc(u64) score)                        << 16;
-                    entry.sort_key = dir_id_part | score_part;
-                }
                 for platform_enumerate_logical_drives() {
                     name := copy_string(it);
 
-                    score, name_highlights := fuzzy_match(name, filter);
+                    score := fuzzy_match(name, filter);
                     if score <= 0 && filter.full_string continue;
                     if filter.full_string then score -= xx name.count;  // prefer shorter name all other things being equal
 
@@ -451,18 +577,13 @@ refresh_entries :: (clear_input := true) {
                     entry.entry_name = name;
                     entry.path = "";
                     entry.icon = .drive;
-                    entry.project_dir_id = 127;
-                    entry.name_highlights = name_highlights;
-                    entry.path_highlights = .[];
 
-                    dir_id_part: u64 = (cast,trunc(u64) (127 - entry.project_dir_id)) << 56;
-                    score_part:  u64 = (cast,trunc(u64) score)                        << 16;
-                    entry.sort_key = dir_id_part | score_part;
+                    entry.sort_key = (cast(u64) max(score, 0)) << 16;
                 }
             } else {
                 // Filter current files
                 for current_files {
-                    score, name_highlights := fuzzy_match(it.name, filter);
+                    score := fuzzy_match(it.name, filter);
                     if score <= 0 && filter.full_string continue;
                     if filter.full_string then score -= xx it.name.count;  // prefer shorter name all other things being equal
 
@@ -470,13 +591,11 @@ refresh_entries :: (clear_input := true) {
                     entry.* = it;
 
                     entry.entry_name = entry.name;
-                    entry.name_highlights = name_highlights;
-                    entry.path_highlights = .[];
 
                     // If we have a buffer for this file we want to show if it's modified or modified on disk
                     buffer_id := find_buffer_id_by_path(entry.full_path);
                     if buffer_id >= 0 {
-                        buffer := *open_buffers[buffer_id];
+                        buffer := get_buffer(buffer_id);
                         if buffer.modified         then entry.flags |= .MODIFIED;
                         if buffer.modified_on_disk then entry.flags |= .MODIFIED_ON_DISK;
                     }
@@ -489,14 +608,14 @@ refresh_entries :: (clear_input := true) {
 
         case .search;
             // When there's text in the filter input, search in all workspace buffers
-            for buffer, buffer_id : open_buffers {
-                maybe_add_a_buffer_entry(buffer, buffer_id);
+            for buffer : open_buffers {
+                maybe_add_a_buffer_entry(buffer);
             }
 
         case .open_editors;
             for buffer_id : most_recent_buffers {
-                buffer := *open_buffers[buffer_id];
-                maybe_add_a_buffer_entry(buffer, buffer_id);
+                buffer := get_buffer(buffer_id);
+                maybe_add_a_buffer_entry(buffer);
             }
     }
 
@@ -512,20 +631,18 @@ refresh_entries :: (clear_input := true) {
             file = File_Info.{ full_path = "", name = "", path = "", icon = .save },
             entry_name = entry_name,
             type = .save,
-            name_highlights = .[],
-            path_highlights = .[],
             sort_key = (1 << 55),  // show after directories but before files (so that people can easily descend into dirs but save as a new file by default)
         });
     }
 
-    if !(mode == .open_editors && !input.text) {  // don't sort most recent buffers if no filters are used
-
+    if use_search_score {
+        quick_sort(entries.filtered, compare_search_entries);
+    } else if !(mode == .open_editors && !input.text) {  // don't sort most recent buffers if no filters are used
         compare_entries :: (e1: Entry, e2: Entry) -> s64 {
             key_diff := cast,no_check(s64) e2.sort_key - cast,no_check(s64) e1.sort_key;
             if key_diff != 0 return key_diff;
             return memcmp(e1.name.data, e2.name.data, min(e1.name.count, e2.name.count));
         }
-
         quick_sort(entries.filtered, compare_entries);
     }
 
@@ -533,10 +650,89 @@ refresh_entries :: (clear_input := true) {
         array_add(*entries.filtered, Entry.{
             file = File_Info.{ full_path = "", name = "", path = "", icon = .dots, },
             type = .nothing,
-            name_highlights = .[],
-            path_highlights = .[],
         });
     }
+}
+
+remember_entry :: (index: int) -> Entry {
+    filtered := open_file_dialog.entries.filtered;
+    if index < 0 || index >= filtered.count return Entry.{ type = .nothing };
+
+    entry := *filtered[index];
+    if entry.buffer_id >= 0 return Entry.{ buffer_id = entry.buffer_id };
+    if entry.type == .drive return Entry.{ type = .drive, name = copy_temporary_string(entry.name) };
+    return Entry.{ type = entry.type, full_path = copy_temporary_string(entry.full_path) };
+}
+
+entry_matches :: (target: *Entry, entry: *Entry) -> bool {
+    if target.type == .nothing || target.type != entry.type return false;
+    if target.buffer_id >= 0 return target.buffer_id == entry.buffer_id;
+    if target.type == .drive return platform_path_equals(target.name, entry.name);
+    if target.type == .save return true;
+    return platform_path_equals(target.full_path, entry.full_path);
+}
+
+get_best_search_match :: (name: string, path: string, chunk: Fuzzy_Filter.Chunk, case_sensitive: bool) -> Search_Match {
+    name_match := fuzzy_match_chunk(name, chunk, case_sensitive);
+    if name_match.kind == .prefix       return Search_Match.{ priority = .name_prefix,      chunk_match = name_match };
+    if name_match.kind == .substring    return Search_Match.{ priority = .name_substring,   chunk_match = name_match };
+
+    path_match := fuzzy_match_chunk(path, chunk, case_sensitive);
+    if path_match.kind == .prefix || path_match.kind == .substring  return Search_Match.{ priority = .path_substring, chunk_match = path_match };
+
+    if name_match.kind == .scattered return Search_Match.{ priority = .name_scattered, chunk_match = name_match };
+    if path_match.kind == .scattered return Search_Match.{ priority = .path_scattered, chunk_match = path_match };
+
+    if case_sensitive || !path || !name return .{};
+
+    // If neither field matches alone, a term can still span the folder and filename
+    auto_release_temp();
+    path_and_name := tprint("%/%", trim_right(path, "/"), name);
+    path_match = fuzzy_match_chunk(path_and_name, chunk, case_sensitive);
+    if path_match.kind != .none return Search_Match.{ priority = .path_scattered, chunk_match = path_match };
+
+    return .{};
+}
+
+get_search_score :: (name: string, path: string, filter: Fuzzy_Filter) -> Search_Score {
+    result: Search_Score;
+
+    for chunk : filter.chunks {
+        search_match := get_best_search_match(name, path, chunk, filter.case_sensitive);
+        if search_match.priority == .none return .{};
+
+        chunk_match := search_match.chunk_match;
+        result.priority_sum   += search_match.priority.(int);
+        result.adjacent_pairs += chunk_match.adjacent_pairs;
+        result.skipped_bytes  += chunk_match.skipped_bytes;
+        result.text_count     += chunk_match.text_count;
+        result.offset_sum     += chunk_match.offset;
+    }
+
+    return result;
+}
+
+compare_search_entries :: (e1: Entry, e2: Entry) -> s64 {
+    s1 := e1.search_score;
+    s2 := e2.search_score;
+
+    if s1.priority_sum   != s2.priority_sum   return s2.priority_sum   - s1.priority_sum;
+    if s1.adjacent_pairs != s2.adjacent_pairs return s2.adjacent_pairs - s1.adjacent_pairs;
+    if s1.skipped_bytes  != s2.skipped_bytes  return s1.skipped_bytes  - s2.skipped_bytes;
+
+    member1 := cast,trunc(u16) e1.workspace_member_index;
+    member2 := cast,trunc(u16) e2.workspace_member_index;
+    if member1 != member2 return member1.(s64) - member2.(s64);
+
+    if e1.workspace_depth != e2.workspace_depth return e1.workspace_depth.(s64) - e2.workspace_depth.(s64);
+
+    if s1.text_count != s2.text_count return s1.text_count - s2.text_count;  // shorter is better
+    if s1.offset_sum != s2.offset_sum return s1.offset_sum - s2.offset_sum;
+
+    name_order := compare_strings(e1.entry_name, e2.entry_name);
+    if name_order != 0 return name_order;
+
+    return compare_strings(e1.full_path, e2.full_path);
 }
 
 get_current_folder_path :: () -> string {
@@ -579,6 +775,7 @@ scan_current_folder :: () {
         entry := array_add(*open_file_dialog.current_files);
         if file.is_directory then entry.type = .folder;
         entry.full_path = full_path;
+        entry.workspace_member_index = find_workspace_member_index(full_path);
         entry.name = name;
         entry.path = "";
         if file.is_directory {
@@ -626,7 +823,7 @@ Open_File_Dialog :: struct {
     root_dir: string;
     current_files: [..] Entry;  // files in the current folder (used in .navigate mode only)
 
-    buffer_id_to_save: s64;  // used when `mode` is `.save`
+    buffer_id_to_save: Buffer_Id;  // used when `mode` is `.save`
 
     entries: struct {
         filtered: [..] Entry;
@@ -636,6 +833,8 @@ Open_File_Dialog :: struct {
         scroll_y: s32;
         scroll_anim := #run Tween_Animation(s32).{ duration = 0.1, func = .lerp };
         per_page: s64 = 10;
+        row_height: float;
+        viewport_height: float;
     }
 
     width_percentage := WIDTH_NORMAL;  // how much of the screen the popup occupies
@@ -660,7 +859,7 @@ Open_File_Dialog :: struct {
 }
 
 Entry :: struct {
-    buffer_id := -1;  // not all entries have buffers
+    buffer_id: Buffer_Id = -1;  // not all entries have buffers
     using file: File_Info;
     flags: enum_flags u8 {  // TODO: remove and just use the buffer pointer, now it should be safe
         MODIFIED;
@@ -668,7 +867,28 @@ Entry :: struct {
     }
     type: enum u8 { file; folder; drive; project_dir; save; nothing; } = .file;
     entry_name: string;
-    name_highlights: [] bool;
-    path_highlights: [] bool;
-    sort_key: u64;
+    sort_key:   u64;
+    search_score: Search_Score;
 }
+
+Search_Score :: struct {
+    priority_sum:   int;
+    adjacent_pairs: int;
+    skipped_bytes:  int;
+    text_count:     int;
+    offset_sum:     int;
+}
+
+Search_Match :: struct {
+    priority: enum {  // weakest to strongest
+        none;
+        path_scattered;
+        name_scattered;
+        path_substring;
+        name_substring;
+        name_prefix;
+    } = .none;
+
+    chunk_match: Fuzzy_Chunk_Match;
+}
+

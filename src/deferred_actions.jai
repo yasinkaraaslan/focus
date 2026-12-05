@@ -42,9 +42,11 @@ defer_action_close_project :: () {
 }
 
 defer_action_refresh_config_or_theme :: (path: string) {
-    clear_action_queue();
-    push_action(.refresh_config_or_theme, .{ type = .refresh_config_or_theme, refresh_config_or_theme = .{ path = copy_string(path) } });
-    push_action(.wait_for_workspace_scanning_to_finish);
+    // Insert actions at the back of the queue without destroying the existing queue
+    push_actions_back(.[
+        .{.refresh_config_or_theme, .{ type = .refresh_config_or_theme, refresh_config_or_theme = .{ path = copy_string(path) } }},
+        .{.wait_for_workspace_scanning_to_finish, .{}},
+    ]);
 }
 
 defer_action_quit :: () {
@@ -56,28 +58,35 @@ defer_action_quit :: () {
 }
 
 defer_action_build_command :: (command_id: s64) {
-    clear_action_queue();
-    push_action(.build_command, .{ type = .build_command, build_command = .{ command_id = command_id } });
-    push_action(.wait_for_killed_command_to_stop);
-    push_action(.kill_running_command);
-    push_action(.wait_for_workspace_scanning_to_finish);
+    if action_already_queued(.build_command) {
+        log("Skipping build command because one is already queued");
+        return;
+    }
+
+    push_actions_back(.[
+        .{.build_command, .{ type = .build_command, build_command = .{ command_id = command_id } }},
+        .{.wait_for_killed_command_to_stop, .{}},
+        .{.kill_running_command, .{}},
+        .{.wait_for_workspace_scanning_to_finish, .{}},
+    ]);
 }
 
-defer_action_save_as :: (buffer_id: s64) {
+defer_action_save_as :: (buffer_id: Buffer_Id) {
     push_action(.save_as, .{ type = .save_as, save_as = .{ buffer_id = buffer_id } });
 }
 
-defer_action_overwrite_buffer :: (buffer_id: s64) {
-    buffer := *open_buffers[buffer_id];
+defer_action_overwrite_buffer :: (buffer_id: Buffer_Id) {
+    clear_action_queue();
+    buffer := get_buffer(buffer_id);
     assert(buffer.has_file && buffer.file.full_path != "");
     push_action(.confirm_overwrite, .{ type = .confirm_overwrite, confirm_overwrite = .{ buffer_id = buffer_id, is_move = false, file_path = copy_string(buffer.file.full_path) } });
 }
 
-defer_action_move :: (buffer_id: s64) {
+defer_action_move :: (buffer_id: Buffer_Id) {
     push_action(.save_as, .{ type = .save_as, save_as = .{ buffer_id = buffer_id, is_move = true } });
 }
 
-defer_action_delete :: (buffer_id: s64) {
+defer_action_delete :: (buffer_id: Buffer_Id) {
     push_action(.delete, .{ type = .delete, delete = .{ buffer_id = buffer_id } });
 }
 
@@ -86,13 +95,13 @@ defer_action_close_pane :: (pane: *Editor_Pane) {
     push_action(.close_pane, .{ type = .close_pane, close_pane = .{ pane = pane } });
 }
 
-defer_action_close_editor :: (editor_id: s64) {
+defer_action_close_editor :: (editor_id: Editor_Id) {
     push_action(.close_editor, .{ type = .close_editor, close_editor = .{ editor_id = editor_id } });
     editor, buffer := get_editor_and_buffer(editor_id);
     if is_unsaved(buffer) && num_editors_for_buffer_in_the_tree(editor.buffer_id) <= 1 then defer_action_save_buffers(.[editor.buffer_id]);
 }
 
-defer_action_close_editors_for_pane :: (pane: *Editor_Pane, except: s64 = -1, notify := false) {
+defer_action_close_editors_for_pane :: (pane: *Editor_Pane, except: Editor_Id = -1, notify := false) {
     if !pane return;
     push_action(.close_editors_for_pane, .{ type = .close_editors_for_pane, close_editors_for_pane = .{ pane = pane, except = except, notify = notify } });
 }
@@ -110,7 +119,7 @@ defer_action_save_all_buffers :: () {
     push_action(.save_buffers, .{ type = .save_buffers, save_buffers = .{ buffer_ids = array_copy(unsaved_buffer_ids) } });
 }
 
-defer_action_save_buffers :: (buffer_ids: [] s64) {
+defer_action_save_buffers :: (buffer_ids: [] Buffer_Id) {
     push_action(.save_buffers, .{ type = .save_buffers, save_buffers = .{ buffer_ids = array_copy(buffer_ids) } });
 }
 
@@ -121,6 +130,7 @@ Deferred_Action_Id :: #type,distinct s64;
 #scope_file
 
 push_action :: (kind: Deferred_Action.Kind, details: Deferred_Action.Details = .{}) {
+    log("PUSH: %\n", kind);
     last_action_id += 1;
 
     array_add(*actions, .{ id = last_action_id, kind = kind, details = details});
@@ -128,10 +138,30 @@ push_action :: (kind: Deferred_Action.Kind, details: Deferred_Action.Details = .
     redraw_requested = true;  // if we push an action during drawing we have to redraw
 }
 
+push_actions_back :: (action_data: [] Deferred_Action_Data) {
+    index := 0;
+
+    for action_data {
+        last_action_id += 1;
+        array_insert_at(*actions, .{ id = last_action_id, kind = it.kind, details = it.details }, index);
+        index += 1;
+    }
+
+    redraw_requested = true;
+}
+
+action_already_queued :: (kind: Deferred_Action.Kind) -> bool {
+    for actions {
+        if it.kind == kind return true;
+    }
+    return false;
+}
+
 execute_top_action :: () -> Action_Result {
     if !actions return .WAIT;
 
     action := actions[actions.count-1];
+
     if #complete action.kind == {
         case .quit;                                     return execute_quit(action);
         case .save_as;                                  return execute_save_as(action);
@@ -158,6 +188,8 @@ execute_top_action :: () -> Action_Result {
 
 remove_top_action :: () {
     action := pop(*actions);
+
+    log("POP: %\n", action.kind);
 
     if #complete action.kind == {
         case .load_project_config;
@@ -227,17 +259,17 @@ Deferred_Action :: struct {
     }
 
     Details :: union type: Details_Type {
-        .save_as                ,, save_as:                 struct { buffer_id: s64; is_move: bool; }
-        .save_buffers           ,, save_buffers:            struct { buffer_ids: [] s64; }
-        .confirm_overwrite      ,, confirm_overwrite:       struct { buffer_id: s64; is_move: bool; file_path: string; }
-        .delete                 ,, delete:                  struct { buffer_id: s64; }
+        .save_as                ,, save_as:                 struct { buffer_id: Buffer_Id; is_move: bool; }
+        .save_buffers           ,, save_buffers:            struct { buffer_ids: [] Buffer_Id; }
+        .confirm_overwrite      ,, confirm_overwrite:       struct { buffer_id: Buffer_Id; is_move: bool; file_path: string; }
+        .delete                 ,, delete:                  struct { buffer_id: Buffer_Id; }
         .load_project_config    ,, load_project_config:     struct { path: string; }
         .reload_workspace       ,, reload_workspace:        struct { automatic: bool; }
         .refresh_config_or_theme,, refresh_config_or_theme: struct { path: string; }
         .open_file              ,, open_file:               struct { path: string; }
         .build_command          ,, build_command:           struct { command_id: s64; }
-        .close_editor           ,, close_editor:            struct { editor_id: s64; }
-        .close_editors_for_pane ,, close_editors_for_pane:  struct { pane: *Editor_Pane; except: s64; notify: bool; }
+        .close_editor           ,, close_editor:            struct { editor_id: Editor_Id; }
+        .close_editors_for_pane ,, close_editors_for_pane:  struct { pane: *Editor_Pane; except: Editor_Id; notify: bool; }
         .close_pane             ,, close_pane:              struct { pane: *Editor_Pane; }
     }
 
@@ -265,6 +297,11 @@ Deferred_Action :: struct {
     }
 }
 
+Deferred_Action_Data :: struct {
+    kind: Deferred_Action.Kind;
+    details: Deferred_Action.Details;
+}
+
 Action_Result :: enum {
     DONE;
     NEXT;
@@ -288,7 +325,7 @@ execute_save_buffers :: (action: Deferred_Action) -> Action_Result {
     if #complete result == {
         case .UNINITTED;
             for buffer_ids {
-                buffer := *open_buffers[it];
+                buffer := get_buffer(it);
                 if !is_unsaved(buffer) remove it;
             }
             if buffer_ids {
@@ -315,13 +352,13 @@ execute_save_buffers :: (action: Deferred_Action) -> Action_Result {
 execute_save_as :: (action: Deferred_Action) -> Action_Result {
     using action.details.save_as;
 
-    buffer := *open_buffers[buffer_id];
+    buffer := get_buffer(buffer_id);
     if is_move && !buffer.has_file then is_move = false;  // if we attempt to move a buffer without a file, save as instead
 
-    _save_to_file_path :: (buffer: *Buffer, buffer_id: s64, file_path: string, is_move: bool) -> Action_Result {
+    _save_to_file_path :: (buffer: *Buffer, file_path: string, is_move: bool) -> Action_Result {
         if file_exists(file_path) {
             remove_top_action();
-            push_action(.confirm_overwrite, .{ type = .confirm_overwrite, confirm_overwrite = .{ buffer_id = buffer_id, is_move = is_move, file_path = copy_string(file_path) } });
+            push_action(.confirm_overwrite, .{ type = .confirm_overwrite, confirm_overwrite = .{ buffer_id = buffer.id, is_move = is_move, file_path = copy_string(file_path) } });
             return .NEXT;
         } else {
             found, directory, file := split_from_right(file_path, #char "/");
@@ -332,7 +369,7 @@ execute_save_as :: (action: Deferred_Action) -> Action_Result {
                     return .CANCEL;
                 }
             }
-            save_buffer_to_file(buffer, buffer_id, file_path);
+            save_buffer_to_file(buffer, file_path);
             if buffer.error_when_saving {
                 add_user_error("Unable to save file into '%'", file_path);
                 return .CANCEL;
@@ -345,10 +382,10 @@ execute_save_as :: (action: Deferred_Action) -> Action_Result {
         }
     }
 
-    if (OS == .WINDOWS || OS == .MACOS) && config.settings.prefer_system_file_dialogs {
+    if (OS == .WINDOWS || OS == .MACOS) && context.config.settings.prefer_system_file_dialogs {
         file_path, success := platform_get_save_file_name(get_buffer_name(buffer));
         if !success return .CANCEL;  // the user did not select a file
-        return _save_to_file_path(buffer, buffer_id, file_path, is_move);
+        return _save_to_file_path(buffer, file_path, is_move);
     }
 
     result, file_path := open_file_dialog_get_result(action.id);
@@ -358,7 +395,7 @@ execute_save_as :: (action: Deferred_Action) -> Action_Result {
             return .WAIT;
 
         case .SELECTED_PATH;
-            return _save_to_file_path(buffer, buffer_id, file_path, is_move);
+            return _save_to_file_path(buffer, file_path, is_move);
 
         case .PENDING;   return .WAIT;
         case .CANCEL;    return .CANCEL;
@@ -370,16 +407,16 @@ execute_save_as :: (action: Deferred_Action) -> Action_Result {
 execute_delete :: (action: Deferred_Action) -> Action_Result {
     using action.details.delete;
 
-    _close_editors_for_buffer :: (buffer_id: s64) {
-        for editor, editor_id : open_editors {
+    _close_editors_for_buffer :: (buffer_id: Buffer_Id) {
+        for editor : open_editors {
             if editor.buffer_id == buffer_id {
-                pane := close_editor_by_id(editor_id);
-                if config.settings.closing_last_editor_in_pane_should_close_pane && pane && !pane.editor_ids then close_pane(pane);
+                pane := close_editor_by_id(editor.id);
+                if context.config.settings.closing_last_editor_in_pane_should_close_pane && pane && !pane.editor_ids then close_pane(pane);
             }
         }
     }
 
-    buffer := *open_buffers[buffer_id];
+    buffer := get_buffer(buffer_id);
     if buffer.readonly  { add_user_warning("Can't delete a readonly buffer"); return .CANCEL; }
     if !buffer.has_file { _close_editors_for_buffer(buffer_id); return .DONE; }  // no one cares it doesn't have a file, they just want it gone
 
@@ -418,13 +455,13 @@ execute_confirm_overwrite :: (action: Deferred_Action) -> Action_Result {
         case .OK_TO_ALL; #through;
         case .OK;        #through;
         case .NO_TO_ALL;  // there's no button "No" in the dialog, just listing here because of the #complete
-            buffer := *open_buffers[buffer_id];
+            buffer := get_buffer(buffer_id);
 
             if buffer.has_file && platform_path_equals(buffer.file.full_path, file_path) {
                 // The user selected the same file as a target. Just save.
-                if !save_buffer(buffer, buffer_id, overwrite = true) return .CANCEL;
+                if !save_buffer(buffer, overwrite = true) return .CANCEL;
             } else {
-                save_buffer_to_file(buffer, buffer_id, file_path);
+                save_buffer_to_file(buffer, file_path);
                 if buffer.error_when_saving {
                     add_user_error("Unable to save file into '%'", file_path);
                     return .CANCEL;
@@ -465,21 +502,31 @@ execute_kill_running_command :: (action: Deferred_Action) -> Action_Result {
 
 execute_load_project_config :: (action: Deferred_Action) -> Action_Result {
     path := action.details.load_project_config.path;
-    success := load_project_config(path, force = true);
-    if !success {
+
+    loaded_project_config := load_config(path);
+    if !loaded_project_config.loaded {
         add_user_error("Couldn't load project config from '%'", path, dismiss_in_seconds = 10, tag = .config);
+        free_loaded_config(*loaded_project_config);
         return .CANCEL;
     }
+
+    merge_and_apply_configs(*global_config, *loaded_project_config);
+
     return .DONE;
 }
 
 execute_close_project :: (action: Deferred_Action) -> Action_Result {
-    success := load_global_config(force = true);
-    if !success {
+    global_config_path := get_global_config_path();
+
+    loaded_global_config := load_config(global_config_path);
+    if !loaded_global_config.loaded {
         add_user_error("Couldn't close project because the global config failed to load", dismiss_in_seconds = 10, tag = .config);
+        free_loaded_config(*loaded_global_config);
         return .CANCEL;
     }
-    project_config.loaded = false;
+
+    merge_and_apply_configs(*loaded_global_config);
+
     return .DONE;
 }
 
@@ -487,7 +534,7 @@ execute_refresh_config_or_theme :: (action: Deferred_Action) -> Action_Result {
     path := action.details.refresh_config_or_theme.path;
     if is_our_config_file(path) {
         refresh_config(path);
-    } else if is_current_theme(path) {
+    } else if is_config_theme_dependency(path) {
         refresh_current_theme();
     }
     return .DONE;
@@ -500,7 +547,7 @@ execute_reload_workspace :: (action: Deferred_Action) -> Action_Result {
 
 execute_build_command :: (action: Deferred_Action) -> Action_Result {
     command_id := action.details.build_command.command_id;
-    command := ifx command_id > 0 then *config.build.commands[command_id-1] else *config.build.defaults;
+    command := ifx command_id > 0 then *context.config.build.commands[command_id-1] else *context.config.build.defaults;
     execute_build_command(command);
     return .CANCEL;  // final command
 }
@@ -527,7 +574,7 @@ execute_wait_for_killed_command_to_stop :: (action: Deferred_Action) -> Action_R
 execute_close_editor :: (action: Deferred_Action) -> Action_Result {
     editor_id := action.details.close_editor.editor_id;
     pane := close_editor_by_id(editor_id);
-    if config.settings.closing_last_editor_in_pane_should_close_pane && pane && !pane.editor_ids then close_pane(pane);
+    if context.config.settings.closing_last_editor_in_pane_should_close_pane && pane && !pane.editor_ids then close_pane(pane);
     return .DONE;
 }
 
@@ -536,7 +583,7 @@ execute_close_editors_for_pane :: (action: Deferred_Action) -> Action_Result {
 
     num_closed := 0;
     {
-        editors_to_close: [..] s64;
+        editors_to_close: [..] Editor_Id;
         editors_to_close.allocator = temp;
         for pane.editor_ids {
             if it == except continue;

@@ -16,7 +16,7 @@ array_insert_bytes_at :: (array: *[..] u8, offset: s64, bytes: [] u8) {
 }
 
 array_add_bytes :: (array: *[..] u8, bytes: [] u8) {
-    if !bytes return;
+    if bytes.count <= 0 return;
 
     new_size := array.count + bytes.count;
     array_reserve(array, new_size);
@@ -48,6 +48,29 @@ arrays_concat :: (array1: [] $T, array2: [] T) -> [] T {
     array_add(*result, ..array1);
     array_add(*result, ..array2);
     return result;
+}
+
+arrays_are_equal :: (array1: [] $T, array2: [] T) -> bool {  // order matters
+    if array1.count != array2.count return false;
+    for array1 {
+        if it != array2[it_index] return false;
+    }
+    return true;
+}
+
+arrays_contain_the_same_items :: (array1: [] $T, array2: [] T) -> bool {  // order doesn't matter
+    if array1.count != array2.count return false;
+
+    for array1 {
+        exists := array_find(array2, it);
+        if !exists return false;
+    }
+    for array2 {
+        exists := array_find(array1, it);
+        if !exists return false;
+    }
+
+    return true;
 }
 
 visual_col_to_byte_offset :: (str: string, target_col: s64, line_indent: s64, tab_size: s32) -> offset: s64, new_col: s64 {
@@ -110,137 +133,112 @@ find_index_from_left_whole_word :: (s: string, substring: string, start_index :=
     return -1;
 }
 
-fuzzy_match :: (str: string, filter: Fuzzy_Filter, only_exact := false) -> score: s32, highlights: [] bool, exact_match := false {
-    highlights := NewArray(str.count, bool, true);
-    if !filter.chunks return 0, highlights;
-
-    MAX_CHARS :: 400;
-
-    // Try matching the full string first and rank it the highest
-    {
-        index := find_index_from_left_nocase(str, filter.full_string, 0);
-        if index >= 0 {
-            memset(highlights.data + index, cast(u8) true, filter.full_string.count);
-            score := (400 + filter.full_string.count) * (MAX_CHARS - index);
-            return cast(s32) score, highlights, true;
-        }
-    }
-
-    score := 0;
-
-    auto_release_temp();
-    chunk_highlights := NewArray(str.count, bool, false,, allocator = temp);  // to store temporary highlights we might later reject
-
-    // Try matching each chunk exactly and accept the match if at least one matches
-    for chunk : filter.chunks {
-        chunk_score := 0;
-        memset(chunk_highlights.data, 0, chunk_highlights.count);
-
-        index := find_index_from_left_nocase(str, chunk.str, 0);
-        if index >= 0 {
-            memset(chunk_highlights.data + index, cast(u8) true, chunk.str.count);
-            chunk_score += (200 + chunk.str.count) * (MAX_CHARS - index) - str.count;
-        }
-
-        if chunk_score >= 0 {
-            score += chunk_score;
-            for i : 0 .. chunk_highlights.count - 1 { highlights[i] |= chunk_highlights[i]; }  // apply chunk highlights
-        }
-    }
-
-    if score > 0 return xx score, highlights, true;  // if we had at least one exact match, don't proceed
-    if score <= 0 && only_exact return xx score, highlights;
-
-    // Then match individual chars
-    for chunk : filter.chunks {
-        pos := 0;
-        chunk_score := 0;
-        memset(chunk_highlights.data, 0, chunk_highlights.count);
-
-        // Try matching the full chunk first
-        for char : chunk.chars {
-            index := find_index_from_left_nocase(str, char, pos);
-            if index < 0 { chunk_score = -1; break; }
-            chunk_highlights[index] = true;
-            chunk_score += 10 * (MAX_CHARS - index);  // the closer to the beginning, the better
-            pos = index + char.count;
-        }
-
-        if chunk_score >= 0 {
-            score += chunk_score;
-            for i : 0 .. chunk_highlights.count - 1 { highlights[i] |= chunk_highlights[i]; }  // apply chunk highlights
-        }
-    }
-
-    // if score <= 0 then memset(highlights.data, 0, highlights.count);  // no match -> no highlighting
-
-    return xx score, highlights;
-}
-
-construct_fuzzy_filter :: (filter_str: string, multi_chunk_search := false) -> Fuzzy_Filter {
-    str := copy_temporary_string(trim(filter_str));
-    if !str return .{};
-
-    chunks: [..] Fuzzy_Filter.Chunk;
-    chunks.allocator = temp;
-
-    // Maybe split into strings separated by spaces or slashes (useful for the open file dialog)
-    strings: [] string;
-    if multi_chunk_search {
-        space := cast(u8) #char " ";
-        replace_chars(str, "\\/", space);
-        strings = split(str, space,, allocator = temp);
-    } else {
-        strings = .[str];  // treat the whole search string as one (useful for commands etc)
-    }
-
-    for s : strings {
-        if !s continue;
-
-        // Split the strings into individual chars
-        chars: [..] string;
-        chars.allocator = temp;
-        array_reserve(*chars, strings.count);
-
-        t := s.data;
-        while t < s.data + s.count {
-            substr: string = ---;
-            substr.data = t;
-            t = unicode_next_character(t);
-            substr.count = t - substr.data;
-            array_add(*chars, substr);
-        }
-
-        array_add(*chunks, Fuzzy_Filter.Chunk.{ str = s, chars = chars });
-    }
-
-    return Fuzzy_Filter.{ full_string = str, chunks = chunks };
-}
-
 bmh_prepare_skip_table :: (needle: string, case_sensitive: bool) -> [256] s32 {
     skip_table: [256] s32 = ---;
     for * skip_table { it.* = cast,no_check(s32) needle.count; }
     if case_sensitive {
-        for i : 0 .. needle.count - 2 { skip_table[needle[i]]           = cast,no_check(s32) (needle.count - 1 - i); }
+        for i : 0 .. needle.count - 2 {
+            skip_table[needle[i]] = cast,no_check(s32) (needle.count - 1 - i);
+        }
     } else {
-        for i : 0 .. needle.count - 2 { skip_table[to_lower(needle[i])] = cast,no_check(s32) (needle.count - 1 - i); }
+        for i : 0 .. needle.count - 2 {
+            shift := cast,no_check(s32) (needle.count - 1 - i);
+            skip_table[to_lower(needle[i])] = shift;
+            skip_table[to_upper(needle[i])] = shift;
+        }
     }
     return skip_table;
 }
 
 bmh_find_index_from_left :: (s: string, needle: string, start_index := 0, skip_table: [] s32, $case_sensitive: bool) -> s64 {
+    last := needle.count - 1;
+    needle_last := needle[last];  // NOTE: assuming that in the case-insensitive case the needle is already lowercased
+    fold_mask: u8 = 0;
+    #if !case_sensitive {
+        if is_lower(needle_last) then fold_mask = 0x20;
+    }
+
     i := start_index;
     last_i := s.count - needle.count;
+
     while i <= last_i {
-        current := to_string(s.data + i, needle.count);
-        #if case_sensitive {
-            if current == needle return i;
-            i += skip_table[s[i + needle.count - 1]];
-        } else {
-            if equal_nocase(current, needle) return i;
-            i += skip_table[to_lower(s[i + needle.count - 1])];
+        last_byte := s[i + last];
+        if (last_byte | fold_mask)  == needle_last {
+            current := to_string(s.data + i, needle.count);
+            #if case_sensitive {
+                if current == needle return i;
+            } else {
+                j := 0;
+                while j < last && to_lower(current[j]) == needle[j] {
+                    j += 1;
+                }
+                if j == last return i;
+            }
         }
+
+        i += skip_table[last_byte];
     }
+
+    return -1;
+}
+
+kmp_build_prefix_table :: (needle: string) -> [] int {
+    if !needle return .[];
+
+    table := NewArray(needle.count, int, initialize = false,, temp);
+    table[0] = 0;
+
+    matched := 0;
+    for i : 1 .. needle.count - 1 {
+        c := needle[i];
+        while matched > 0 && c != needle[matched] {
+            matched = table[matched - 1];
+        }
+        if c == needle[matched] then matched += 1;
+        table[i] = matched;
+    }
+
+    return table;
+}
+
+kmp_find_index_from_left :: (str: string, needle: string, table: [] int) -> s64 {
+    if !needle || needle.count > str.count return -1;
+    assert(table.count == needle.count);
+
+    first := needle[0];
+    if needle.count == 1 return find_index_from_left(str, first);
+
+    // Leave short tails to the scalar loop rather than paying SIMD setup cost.
+    MIN_SKIP_BYTES :: 32;
+
+    i := 0;
+    matched := 0;
+    while i < str.count {
+        c := str[i];
+
+        if matched == 0 {
+            if c != first {
+                if str.count - i < MIN_SKIP_BYTES {
+                    i += 1;
+                    continue;
+                }
+
+                i = find_index_from_left(str, first, i + 1);
+                if i < 0 return -1;
+            }
+
+            matched = 1;
+        } else {
+            while matched > 0 && c != needle[matched] {
+                matched = table[matched - 1];
+            }
+            if c == needle[matched] then matched += 1;
+            if matched == needle.count return i - needle.count + 1;
+        }
+
+        i += 1;
+    }
+
     return -1;
 }
 
@@ -472,22 +470,6 @@ is_all_whitespace :: (s: string) -> bool {
     return true;
 }
 
-find_index_from_right_nocase :: (s: string, substring: string, start_index := 0) -> s64 {
-    if !substring return -1;
-    x := s;
-    if start_index {
-        if start_index > s.count return -1; // assert?
-        x.count = start_index;
-    }
-
-    for < i: x.count-substring.count..0 {
-        t := slice(x, i, substring.count);
-        if equal_nocase(t, substring) return i;
-    }
-
-    return -1;
-}
-
 count_whitespace :: (bytes: Array(u8), start_offset: s32, max_offset: s32, spaces := " \t") -> count: s32 {
     subarray := to_view(bytes, start_offset, max_offset - start_offset);
     for subarray {
@@ -622,11 +604,11 @@ get_num_cpus :: () -> s32 {
 }
 
 starts_with :: inline (s: string, ch: u8) -> bool {
-    return s && (s[0] == ch);
+    return (s.count >= 1) && (s[0] == ch);
 }
 
 ends_with :: inline (s: string, ch: u8) -> bool {
-    return s && (s[s.count - 1] == ch);
+    return (s.count >= 1) && (s[s.count - 1] == ch);
 }
 
 // a version of `split()` from the `String` module that returns an array with a maximum
@@ -692,16 +674,6 @@ Movement_Type :: enum {
     by_character_type_fast;  // like above, but treats underscores as part of word, and skips 1 space (unless multiple cursors are used)
     through_word;            // goes through anything to reach the end of the next word block
     through_word_throttled;  // like above, but goes through at most 2 blocks of characters at a time
-}
-
-Fuzzy_Filter :: struct {
-    full_string: string;
-    chunks: [] Chunk;
-
-    Chunk :: struct {
-        str: string;
-        chars: [] string;
-    }
 }
 
 rgb_from_hsl :: (hsl: Vector3) -> Vector3 {
@@ -823,7 +795,90 @@ Option :: struct($T: Type) {
     is_set: bool;
 }
 
+operator== :: (a: Option, b: Option) -> bool {
+    if a.is_set != b.is_set return false;
+    if !a.is_set return true;
+    return a.value == b.value;
+}
+
 some :: (value: $T) -> Option(T) {
     return .{ value = value, is_set = true };
 }
 
+allocator_of :: (pool: *Flat_Pool) -> Allocator {
+    return .{ proc = flat_pool_allocator_proc, data = pool };
+}
+
+deep_copy :: (value: $T) -> T {
+    ti :: type_info(T);
+
+    #if T == string {
+        return copy_string(value);
+    }
+    else #if ti.type == .ARRAY {
+        result: T;
+
+        #insert -> string {
+            if ti.array_type == .FIXED return "";
+            return "array_resize(*result, value.count);";  // don't typecheck array_resize for fixed arrays
+        }
+
+        for * result {
+            it.* = deep_copy(value[it_index]);
+        }
+
+        return result;
+    }
+    else #if ti.type == .STRUCT {
+        #assert !(ti.textual_flags & .UNION) "deep_copy doesn't support unions";
+
+        result := value;
+
+        #insert -> string {
+            b: String_Builder;
+
+            for member : ti.members {
+                if member.flags & (.CONSTANT | .IMPORTED) continue;
+                if member.flags & .OVERLAY {
+                    info := ti;
+                    assert(is_value_only(info), "deep_copy: struct '%' has overlays and is not value-only. Provide an explicit copying function", ti.name);
+                    return "";  // nothing to copy for value-only structs after result := value;
+                }
+                print_to_builder(*b, "result.%1 = deep_copy(value.%1);\n", member.name);
+            }
+
+            return builder_to_string(*b);
+        }
+
+        return result;
+    }
+    else #if ti.type == .INTEGER || ti.type == .FLOAT || ti.type == .BOOL || ti.type == .ENUM {
+        return value;
+    }
+    else {
+        #assert false "Unsupported type in deep_copy";
+    }
+}
+
+is_value_only :: (info: *Type_Info) -> bool {
+    if info.type == .INTEGER || info.type == .FLOAT || info.type == .BOOL || info.type == .ENUM  return true;
+
+    if info.type == .ARRAY {
+        ai := cast(*Type_Info_Array) info;
+        if ai.array_type != .FIXED return false;  // needs allocated storage
+        return is_value_only(ai.element_type);
+    }
+
+    if info.type == .STRUCT {
+        si := cast(*Type_Info_Struct) info;
+        if si.textual_flags & .UNION return false;  // not supporting unions
+        for member : si.members {
+            if member.flags & (.CONSTANT | .IMPORTED) continue;
+            if !is_value_only(member.type) return false;
+        }
+        return true;
+    }
+
+    // Strings, pointers and other unsupported types
+    return false;
+}

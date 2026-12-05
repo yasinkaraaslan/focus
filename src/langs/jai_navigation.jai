@@ -1,6 +1,6 @@
 // Apply the source graph to workspace matches after lexical lookup. It is
 // built from the indexes refreshed during the candidate scan.
-filter_jai_workspace_definitions :: (candidates: *[..] Definition_Location, origin_id: s64) {
+filter_jai_workspace_definitions :: (candidates: *[..] Definition_Location, origin_id: Buffer_Id) {
     if !candidates return;
 
     graph := build_jai_load_graph();
@@ -8,7 +8,7 @@ filter_jai_workspace_definitions :: (candidates: *[..] Definition_Location, orig
     mark_jai_reachable_files(*graph, active_only = true);
 
     imports := collect_jai_import_names(graph, origin_id);
-    origin := *open_buffers[origin_id];
+    origin := get_buffer(origin_id);
     origin_path := origin.file.full_path;
     origin_module := find_jai_module_path(*graph.paths, origin_path);
 
@@ -18,10 +18,15 @@ filter_jai_workspace_definitions :: (candidates: *[..] Definition_Location, orig
     kept := 0;
     for candidate : candidates.* {
         id := candidate.buffer_id;
-        file := graph.files[id];
-        if id != origin_id && file.reachable && !file.active continue;
+        found_node, node := table_find(*graph.buffer_nodes, id);
+        if found_node {
+            file := graph.files[node];
+            if id != origin_id && file.reachable && !file.active continue;
+        }
 
-        module := find_jai_module_path(*graph.paths, open_buffers[id].file.full_path);
+        found_buf, buf := find_buffer(id);
+        if !found_buf continue;
+        module := find_jai_module_path(*graph.paths, buf.file.full_path);
         relevant_module := false;
         if module.name {
             preferred := find_local_jai_module(*graph.paths, origin_path, module.name);
@@ -50,10 +55,12 @@ filter_jai_workspace_definitions :: (candidates: *[..] Definition_Location, orig
 
 Jai_Load_Graph :: struct {
     paths: Table(string, s64);
-    files: [] File;
+    buffer_nodes: Table(Buffer_Id, s64);
+    files: [..] File;
     edges: [..] Edge;
 
     File :: struct {
+        buffer_id: Buffer_Id = -1;
         outgoing, incoming: s64 = -1;
         reachable, active: bool;
     }
@@ -68,17 +75,21 @@ Jai_Load_Graph :: struct {
 build_jai_load_graph :: () -> Jai_Load_Graph {
     graph: Jai_Load_Graph;
     graph.paths.allocator = temp;
+    graph.buffer_nodes.allocator = temp;
+    graph.files.allocator = temp;
     graph.edges.allocator = temp;
-    graph.files = NewArray(open_buffers.count, Jai_Load_Graph.File,, allocator = temp);
 
-    for * buffer, id : open_buffers {
+    for * buffer : open_buffers {
         if buffer.lang != .Jai || !buffer.has_file || buffer.internal || buffer.binary continue;
         if buffer.deleted && !buffer.modified continue;
-        table_set(*graph.paths, jai_navigation_path_key(buffer.file.full_path), id);
+        node := graph.files.count;
+        array_add(*graph.files, .{buffer_id = buffer.id});
+        table_set(*graph.paths, jai_navigation_path_key(buffer.file.full_path), node);
+        table_set(*graph.buffer_nodes, buffer.id, node);
     }
 
-    for id, path : graph.paths {
-        buffer := *open_buffers[id];
+    for node, path : graph.paths {
+        buffer := get_buffer(graph.files[node].buffer_id);
         parent := path_strip_filename(path);
 
         for link : buffer.jai_definitions.loads {
@@ -87,8 +98,8 @@ build_jai_load_graph :: () -> Jai_Load_Graph {
             if target < 0 continue;
 
             edge := graph.edges.count;
-            array_add(*graph.edges, .{id, target, graph.files[id].outgoing, graph.files[target].incoming, link.inactive});
-            graph.files[id].outgoing = edge;
+            array_add(*graph.edges, .{node, target, graph.files[node].outgoing, graph.files[target].incoming, link.inactive});
+            graph.files[node].outgoing = edge;
             graph.files[target].incoming = edge;
         }
     }
@@ -99,22 +110,22 @@ mark_jai_reachable_files :: (graph: *Jai_Load_Graph, active_only: bool) {
     pending: [..] s64;
     pending.allocator = temp;
 
-    mark_reached :: (files: [] Jai_Load_Graph.File, id: s64, active_only: bool) -> bool {
-        flag := ifx active_only then *files[id].active else *files[id].reachable;
+    mark_reached :: (files: [] Jai_Load_Graph.File, node: s64, active_only: bool) -> bool {
+        flag := ifx active_only then *files[node].active else *files[node].reachable;
         if flag.* return false;
         flag.* = true;
         return true;
     }
 
-    for id, _ : graph.paths {
-        if graph.files[id].incoming >= 0 continue;
-        mark_reached(graph.files, id, active_only);
-        array_add(*pending, id);
+    for node, _ : graph.paths {
+        if graph.files[node].incoming >= 0 continue;
+        mark_reached(graph.files, node, active_only);
+        array_add(*pending, node);
     }
 
     while pending {
-        id := pop(*pending);
-        i := graph.files[id].outgoing;
+        node := pop(*pending);
+        i := graph.files[node].outgoing;
         while i >= 0 {
             edge := graph.edges[i];
             i = edge.next_outgoing;
@@ -124,27 +135,39 @@ mark_jai_reachable_files :: (graph: *Jai_Load_Graph, active_only: bool) {
     }
 }
 
-collect_jai_import_names :: (graph: Jai_Load_Graph, origin_id: s64) -> Table(string, bool) {
+collect_jai_import_names :: (graph: Jai_Load_Graph, origin_id: Buffer_Id) -> Table(string, bool) {
     names: Table(string, bool);
     names.allocator = temp;
+
+    found_origin, origin_node := table_find(*graph.buffer_nodes, origin_id);
+    if !found_origin {
+        found_buf, origin := find_buffer(origin_id);
+        if found_buf {
+            for span : origin.jai_definitions.imports {
+                table_set(*names, get_range_as_string(origin, span), true);
+            }
+        }
+        return names;
+    }
+
     visited: Table(s64, bool);
     visited.allocator = temp;
     pending: [..] s64;
     pending.allocator = temp;
-    array_add(*pending, origin_id);
+    array_add(*pending, origin_node);
 
     while pending {
-        id := pop(*pending);
-        if table_contains(*visited, id) continue;
-        table_set(*visited, id, true);
+        node := pop(*pending);
+        if table_contains(*visited, node) continue;
+        table_set(*visited, node, true);
 
-        buffer := *open_buffers[id];
+        buffer := get_buffer(graph.files[node].buffer_id);
         for span : buffer.jai_definitions.imports {
             table_set(*names, get_range_as_string(buffer, span), true);
         }
 
         // A source file can see imports from the program that loads it.
-        i := graph.files[id].incoming;
+        i := graph.files[node].incoming;
         while i >= 0 {
             edge := graph.edges[i];
             i = edge.next_incoming;

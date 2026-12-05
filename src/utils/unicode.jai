@@ -58,9 +58,24 @@ advance_by_chars :: (s: string, num_chars: s64, tab_size: s32) -> string, remain
     return result, col - num_chars;
 }
 
-take_first_n_chars :: (s: string, num_chars: s64, tab_size: s32) -> string {
+advance_by_chars_no_tabs :: (s: string, num_chars: s64) -> string, remainder: s64 {
     result := s;
-    result.count -= advance_by_chars(result, num_chars, tab_size).count;
+    col := 0;
+    while result && col < num_chars {
+        byte := result[0];
+        safe_advance(*result, 1 + trailingBytesForUTF8[byte]);
+        col += 1;
+    }
+    return result, col - num_chars;
+}
+
+take_first_n_chars :: (s: string, num_chars: s64, tab_size: s32 = 0) -> string {
+    result := s;
+    if tab_size > 0 {
+        result.count -= advance_by_chars(result, num_chars, tab_size).count;
+    } else {
+        result.count -= advance_by_chars_no_tabs(result, num_chars).count;
+    }
     return result;
 }
 
@@ -118,14 +133,26 @@ prev_char_offset :: (bytes: Array(u8), offset: s32) -> s32, byte: u8 {
     return new_offset, byte;
 }
 
-// If the passed offset falls in the middle of a utf8 char, it will return the next valid char's offset
-// or -1 if valid char is not found
-to_valid_utf8_char_offset :: (bytes: Array(u8), offset: s32) -> s32 {
+prev_utf8_char_boundary :: (bytes: [] u8, offset: int) -> int {
+    if offset >= bytes.count return bytes.count;
+    while offset > 0 {
+        if (bytes[offset] & 0b1100_0000) != 0b1000_0000 return offset;
+        offset -= 1;
+    }
+    return 0;
+}
+
+next_utf8_char_boundary :: (bytes: [] u8, offset: int) -> int {
+    if offset < 0 return 0;
     while offset < bytes.count {
         if (bytes[offset] & 0b1100_0000) != 0b1000_0000 return offset;
         offset += 1;
     }
-    return -1;
+    return bytes.count;
+}
+
+to_valid_utf8_char_offset :: (bytes: Array(u8), offset: s32) -> s32 {
+    return cast(s32) next_utf8_char_boundary(to_view(bytes), offset);
 }
 
 unicode_character_and_next_position :: (ptr: *u8) -> char: u32, next_ptr: *u8 {

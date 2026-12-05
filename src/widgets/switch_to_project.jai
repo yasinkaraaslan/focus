@@ -56,7 +56,7 @@ switch_to_project_refresh_entries :: (filter: Fuzzy_Filter) {
     }
     visit_files(projects_dir, recursive = true, *project_configs, visitor, visit_files = true, visit_directories = false);
 
-    if #complete config.settings.projects_sorting_order == {
+    if #complete context.config.settings.projects_sorting_order == {
         case .most_recent_first;
             // already sorted this way
 
@@ -68,7 +68,7 @@ switch_to_project_refresh_entries :: (filter: Fuzzy_Filter) {
     }
 
     for project : project_configs {
-        score, highlights := fuzzy_match(project.name, filter);
+        score, _, highlights := fuzzy_match(project.name, filter, want_highlights = true);
         if score <= 0 && filter.full_string continue;
 
         entry := array_add(*filtered);

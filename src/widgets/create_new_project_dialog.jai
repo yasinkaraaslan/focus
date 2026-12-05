@@ -80,7 +80,7 @@ create_project :: () {
 
     add_success_message("Project '%' has been created", project_name, dismiss_in_seconds = 3);
 
-    if config.settings.switch_to_project_after_create {
+    if context.config.settings.switch_to_project_after_create {
         defer_action_switch_to_project(file_path, open_file_after = file_path);
     }
 }
