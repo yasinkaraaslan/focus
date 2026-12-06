@@ -487,12 +487,25 @@ is_file_filter_control_path :: (path: string) -> bool {
     if !context.config.settings.respect_gitignore return false;
     name := filter_basename(path);
     if !platform_path_equals(name, ".gitignore") && !platform_path_equals(name, ".git") return false;
+    parent := filter_parent_directory(path);
     for member : context.config.workspace.members {
         root := member;
         if !is_directory(root) root = filter_parent_directory(root);
-        if filter_path_within(path, root) return true;
-        parent := filter_parent_directory(path);
         if filter_path_within(root, parent) return true;
+        if !filter_path_within(path, root) continue;
+        // Ignore control files inside directories that the workspace never descends into.
+        dir := parent;
+        reachable := true;
+        while !platform_path_equals(dir, root) {
+            if !filter_should_descend(dir) {
+                reachable = false;
+                break;
+            }
+            next := filter_parent_directory(dir);
+            if next == dir break;
+            dir = next;
+        }
+        if reachable return true;
     }
     return false;
 }
