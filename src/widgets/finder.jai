@@ -459,30 +459,50 @@ search_threadproc :: (group: *Thread_Group, thread: *Thread, work: *void) -> Thr
     includes := parse_finder_file_filters(include);
     excludes := parse_finder_file_filters(exclude);
 
+    scratch: [..] u8;
+    scratch.allocator = focus_allocator;
+    defer array_free(scratch);
+
     for buffer : array_view(buffer_ptrs_snapshot, buffer_start_index, buffer_end_index - buffer_start_index + 1) {
         if search_task_is_stale(task) break;
+        auto_release_temp();
 
-        // Make sure the buffer contents doesn't change while we're scanning it
-        lock(*buffer.content_lock);
-        defer unlock(*buffer.content_lock);
+        file_path: string;
+        buffer_id: Buffer_Id;
+        buffer_sort_key: u64;
 
-        // Search in buffer
-        if (buffer.deleted && !buffer.modified) || buffer.binary || buffer.internal  continue;  // do not search
-        path := ifx buffer.has_file then buffer.file.full_path else "";
-        if includes && !finder_path_matches_any(path, includes) continue;
-        if excludes &&  finder_path_matches_any(path, excludes) continue;
+        {
+            lock(*buffer.content_lock);
+            defer unlock(*buffer.content_lock);
 
-        // Sort key parts
-        member_order := min(buffer.file.workspace_member_index.(int) + 2, 127);
-        member_part:    u64 = (cast,trunc(u64) member_order) << 56;
-        buffer_id_part: u64 = (cast,trunc(u64) (buffer_start_index + it_index))  << 32;
-        if buffer.modified || buffer.modified_on_disk then member_part = 0;  // make sure modified buffers are on top
-        buffer_sort_key: u64 = member_part | buffer_id_part;
+            if (buffer.deleted && !buffer.modified) || buffer.binary || buffer.internal continue;  // do not search
+            path := ifx buffer.has_file then buffer.file.full_path else "";
+            if includes && !finder_path_matches_any(path, includes) continue;
+            if excludes &&  finder_path_matches_any(path, excludes) continue;
 
-        if regex_search {
-            find_all_using_regex(task, regex, buffer, buffer_sort_key);
-        } else {
-            find_all(task, buffer, buffer_sort_key);
+            // Sort key parts
+            member_order := min(buffer.file.workspace_member_index.(int) + 2, 127);
+            member_part:    u64 = (cast,trunc(u64) member_order) << 56;
+            buffer_id_part: u64 = (cast,trunc(u64) (buffer_start_index + it_index))  << 32;
+            if buffer.modified || buffer.modified_on_disk then member_part = 0;  // make sure modified buffers are on top
+            buffer_sort_key = member_part | buffer_id_part;
+            buffer_id = buffer.id;
+
+            if buffer.content_loaded {
+                text := to_string(buffer.bytes);
+                if regex_search then find_all_using_regex(task, regex, buffer_id, text, buffer_sort_key);
+                else                 find_all(task, buffer_id, text, buffer_sort_key);
+            } else if path {
+                file_path = copy_temporary_string(path);
+            }
+        }
+
+        if file_path {
+            ok, text := read_file_text_into_scratch(file_path, *scratch, strip_crlf = true);
+            if ok {
+                if regex_search then find_all_using_regex(task, regex, buffer_id, text, buffer_sort_key);
+                else                 find_all(task, buffer_id, text, buffer_sort_key);
+            }
         }
 
         if results.count == max_results break;
@@ -543,8 +563,8 @@ finder_path_matches_any :: (path: string, filters: [] Finder_File_Filter) -> boo
     return false;
 }
 
-find_all_using_regex :: (using task: *Search_Task, regex: re.Regexp, buffer: Buffer, buffer_sort_key: u64) {
-    buffer_str := to_string(buffer.bytes);
+find_all_using_regex :: (using task: *Search_Task, regex: re.Regexp, buffer_id: Buffer_Id, full_str: string, buffer_sort_key: u64) {
+    buffer_str := full_str;
 
     while true {
         if !buffer_str break;
@@ -555,9 +575,9 @@ find_all_using_regex :: (using task: *Search_Task, regex: re.Regexp, buffer: Buf
         if !matched break;
 
         c := captures[0];
-        offset := c.data - buffer.bytes.data;
+        offset := c.data - full_str.data;
         count  := c.count;
-        if offset < 0 || offset >= buffer.bytes.count break;
+        if offset < 0 || offset >= full_str.count break;
 
         advance_amount := c.data - buffer_str.data + count;
         if advance_amount > 0 then advance(*buffer_str, advance_amount);
@@ -566,7 +586,7 @@ find_all_using_regex :: (using task: *Search_Task, regex: re.Regexp, buffer: Buf
 
         // Valid result, add to the list
         result := array_add(*results);
-        result.buffer_id    = xx buffer.id;
+        result.buffer_id    = xx buffer_id;
         result.match_offset = xx offset;
         result.match_count  = xx count;
 
@@ -577,8 +597,7 @@ find_all_using_regex :: (using task: *Search_Task, regex: re.Regexp, buffer: Buf
     }
 }
 
-find_all :: (using task: *Search_Task, buffer: Buffer, buffer_sort_key: u64) {
-    buffer_str := to_string(buffer.bytes);
+find_all :: (using task: *Search_Task, buffer_id: Buffer_Id, buffer_str: string, buffer_sort_key: u64) {
     offset := 0;
     end_of_starts := buffer_str.count - needle.count + 1;
 
@@ -602,7 +621,7 @@ find_all :: (using task: *Search_Task, buffer: Buffer, buffer_sort_key: u64) {
             if whole_word && !is_whole_word(buffer_str, offset, needle.count) { offset += needle.count; continue; }
 
             result := array_add(*results);
-            result.buffer_id    = xx buffer.id;
+            result.buffer_id    = xx buffer_id;
             result.match_offset = xx offset;
             result.match_count  = xx needle.count;
 

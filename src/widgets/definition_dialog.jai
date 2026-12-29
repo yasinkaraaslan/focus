@@ -65,6 +65,7 @@ find_jai_definitions :: (origin_id: Buffer_Id, name: string, position: s32) -> [
     candidates.allocator = temp;
 
     origin := get_buffer(origin_id);
+    ensure_buffer_loaded(origin);
     refresh_jai_definition_index(origin);
 
     // The nearest visible lexical scope wins. Keep all declarations in that
@@ -93,6 +94,7 @@ find_jai_definitions :: (origin_id: Buffer_Id, name: string, position: s32) -> [
         id := buffer.id;
         if id == origin_id || buffer.lang != .Jai || !buffer.has_file || buffer.internal || buffer.binary continue;
         if buffer.deleted && !buffer.modified continue;
+        ensure_buffer_loaded(buffer);
         refresh_jai_definition_index(buffer);
         add_jai_file_definitions(*candidates, id, name);
     }

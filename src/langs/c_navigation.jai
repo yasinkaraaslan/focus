@@ -53,11 +53,28 @@ find_c_definitions :: (origin_id: Buffer_Id, name: string, tag: bool, position: 
     candidates.allocator = temp;
     best_rank := -1;
 
+    scratch: [..] u8;
+    scratch.allocator = focus_allocator;
+    defer array_free(scratch);
+
     for * buffer : open_buffers {
         if buffer.lang != .C || buffer.internal || buffer.binary continue;
         id := buffer.id;
         same_file := id == origin_id;
         if !same_file && (!buffer.has_file || (buffer.deleted && !buffer.modified)) continue;
+
+        // Skip parsing/loading unindexed or hollow buffers that do not even contain the target identifier.
+        if !buffer.content_loaded {
+            if same_file {
+                ensure_buffer_loaded(buffer);
+            } else {
+                ok, text := read_file_text_into_scratch(buffer.file.full_path, *scratch, strip_crlf = false);
+                if !ok || fast_find_index_from_left(text, name) < 0 continue;
+                ensure_buffer_loaded(buffer);
+            }
+        } else if !buffer.c_definitions.ready || buffer.c_definitions.revision != buffer.content_revision {
+            if fast_find_index_from_left(to_string(buffer.bytes), name) < 0 continue;
+        }
 
         refresh_c_definition_index(buffer);
         is_header := false;

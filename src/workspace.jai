@@ -134,25 +134,31 @@ start_workspace_scan :: () {
 }
 
 complete_workspace_scan :: () {
-    // Make sure we don't leak any scan job data if it's aborted prematurely
-    for job : scan_jobs {
-        for * buffer_data : job.results {
-            free_buffer_data(buffer_data);
-        }
-    }
     scan_jobs = .[];
 
     workspace_scan_complete = true;
+    array_reset_keeping_memory(*files_to_scan);
+    #if OS == .LINUX {
+        array_reset_keeping_memory(*dirs_to_watch);
+    }
     reset(*scan_memory_pool);
     release_config_snapshot(scan_config_snapshot);
     scan_config_snapshot = null;
 }
 
 get_workspace_scan_progress :: () -> float {
+    if num_jobs_to_complete <= 0 return 1.0;
     return clamp(cast(float) num_jobs_completed / num_jobs_to_complete, 0.0, 1.0);
 }
 
 workspace_update :: () {
+    finish_scan :: () {
+        #if OS == .LINUX { start_file_watcher(dirs_to_watch); } else { start_file_watcher(); }
+        complete_workspace_scan();
+        init_open_file_dialog();
+        init_finder();
+    }
+
     flush_file_filter_warnings();
     if !workspace_scan_complete {
         if !file_list_ready {
@@ -162,14 +168,25 @@ workspace_update :: () {
                 shutdown(*file_list_thread_group);
                 file_list_thread_group = Thread_Group.{};
 
-                for files_to_scan {
-                    // Don't schedule scans for files we already have to avoid wasteful work
-                    if find_buffer_id_by_path(it) >= 0 remove it;
+                scan_pool_allocator := allocator_of(*scan_memory_pool);
+                paths_to_probe: [..] string;
+                paths_to_probe.allocator = scan_pool_allocator;
+
+                for path : files_to_scan {
+                    if find_buffer_id_by_path(path) >= 0 continue;
+                    needs_probe, is_binary := file_needs_binary_probe(path);
+                    if needs_probe      then array_add(*paths_to_probe, path);
+                    else if !is_binary  then register_hollow_buffer(path);
                 }
 
-                // Start the actual scanning of the workspace
+                // Start lightweight parallel 4KB binary probing only for unknown-extension files
                 num_jobs_to_complete = 0;
                 num_jobs_completed   = 0;
+
+                if !paths_to_probe {
+                    finish_scan();
+                    return;
+                }
 
                 num_cpus := get_num_cpus();
                 num_threads := max(num_cpus - 1, 1);
@@ -181,21 +198,21 @@ workspace_update :: () {
 
                 start(*scanner_thread_group);
 
-                files_per_thread := min((files_to_scan.count / num_threads) + 1, MAX_FILES_PER_JOB);
-                num_ranges  := (files_to_scan.count / files_per_thread) + 1;
+                files_per_thread := min((paths_to_probe.count / num_threads) + 1, MAX_FILES_PER_JOB);
+                num_ranges  := (paths_to_probe.count / files_per_thread) + 1;
 
-                scan_jobs = NewArray(num_ranges, Workspace_Scan_Job,, allocator_of(*scan_memory_pool));  // to avoid individual allocations
+                scan_jobs = NewArray(num_ranges, Workspace_Scan_Job,, scan_pool_allocator);  // to avoid individual allocations
 
                 for 0..num_ranges-1 {
                     start := it * files_per_thread;
-                    count := min(files_per_thread, files_to_scan.count - start);
+                    count := min(files_per_thread, paths_to_probe.count - start);
                     if count <= 0 break;
 
                     job := *scan_jobs[it];
-                    job.paths = array_view(files_to_scan, start, count);
-                    array_reserve(*job.results, count,, allocator_of(*scan_memory_pool));  // NOTE: we do this so that threads don't have to grow the arrays concurrently, which is not safe
+                    job.paths = array_view(paths_to_probe, start, count);
+                    array_reserve(*job.results, count,, scan_pool_allocator);  // NOTE: we do this so that threads don't have to grow the arrays concurrently, which is not safe
 
-                    logging_name := sprint("Scan [%:%]", start, start + count,, allocator_of(*scan_memory_pool));
+                    logging_name := sprint("Probe [%:%]", start, start + count,, scan_pool_allocator);
                     add_work(*scanner_thread_group, job, logging_name);
 
                     num_jobs_to_complete += 1;
@@ -211,11 +228,9 @@ workspace_update :: () {
         for results {
             job := cast(*Workspace_Scan_Job) it;
 
-            for * buffer_data : job.results {
-                if find_buffer_id_by_path(buffer_data.file.full_path) >= 0 {
-                    free_buffer_data(buffer_data);
-                } else {
-                    publish_prepared_buffer(buffer_data);
+            for path : job.results {
+                if find_buffer_id_by_path(path) < 0 {
+                    register_hollow_buffer(path);
                 }
             }
         }
@@ -224,13 +239,9 @@ workspace_update :: () {
         if num_jobs_completed >= num_jobs_to_complete {
             shutdown(*scanner_thread_group);
             scanner_thread_group = Thread_Group.{};
-
-            complete_workspace_scan();
-
-            start_file_watcher();
-
-            init_open_file_dialog();
-            init_finder();
+            finish_scan();
+        } else {
+            redraw_requested = true;  // keep polling scan workers instead of waiting for the 1s refresh timer
         }
         return;
     }
@@ -277,17 +288,20 @@ reload_workspace :: (automatic := false) {
     // Preserve open buffers and editors if they belong to the new workspace
     buffers_to_remove: [..] Buffer_Id;
     buffers_to_remove.allocator = temp;
+    buffers_to_remove_set: Table(Buffer_Id, bool);
+    buffers_to_remove_set.allocator = temp;
 
     for * buffer : open_buffers {
         if should_keep_buffer_when_reloading_workspace(buffer, automatic) continue;
         array_add(*buffers_to_remove, buffer.id);
+        table_set(*buffers_to_remove_set, buffer.id, true);
     }
 
     editors_to_remove: [..] Editor_Id;
     editors_to_remove.allocator = temp;
 
     for * editor : open_editors {
-        if !array_find(buffers_to_remove, editor.buffer_id) continue;
+        if !table_contains(*buffers_to_remove_set, editor.buffer_id) continue;
         array_add(*editors_to_remove, editor.id);
     }
 
@@ -300,8 +314,19 @@ reload_workspace :: (automatic := false) {
         remove_editor(editor_id);
     }
 
+    // Compact most_recent_buffers in O(M) instead of O(B * M)
+    {
+        write_idx := 0;
+        for id : most_recent_buffers {
+            if !table_contains(*buffers_to_remove_set, id) {
+                most_recent_buffers[write_idx] = id;
+                write_idx += 1;
+            }
+        }
+        most_recent_buffers.count = write_idx;
+    }
+
     for buffer_id : buffers_to_remove {
-        array_ordered_remove_by_value(*most_recent_buffers, buffer_id);
         remove_buffer(buffer_id);
     }
 
@@ -311,7 +336,7 @@ reload_workspace :: (automatic := false) {
     array_reset(*editor_paste_animations);
 
     for buffer_edit_notifications {
-        if array_find(buffers_to_remove, it.buffer_id) remove it;
+        if table_contains(*buffers_to_remove_set, it.buffer_id) remove it;
     }
 
     // Refresh remaining file-backed buffer data
@@ -396,28 +421,106 @@ file_list_threadproc :: (group: *Thread_Group, thread: *Thread, work: *void) -> 
     table_reset(*file_list_table);
 
     array_reset(*files_to_scan);
+    #if OS == .LINUX {
+        array_reset(*dirs_to_watch);
+    }
     for workspace_members {
         if it.is_directory continue;
+        if should_ignore_file(it.path, check_for_zeroes_if_needed = false) continue;
         full_path := copy_string(it.path,, allocator=scan_pool_allocator);
         array_add(*files_to_scan, full_path);
         table_add(*file_list_table, full_path, true);
     }
 
-    maybe_add_file_to_scan_list :: (file: *File_Visit_Info, userdata: Allocator) {
-        if file.is_directory {
-            if !should_descend_into_dir(file.full_name) then file.descend_into_directory = false;
-            return;
+    #if OS == .LINUX {
+        scan_directory_tree_linux :: (root_dir: string, scan_pool_allocator: Allocator) {
+            P :: #import "POSIX";
+
+            Queue_Entry :: struct { path: string; watch: bool; }
+            queue: [..] Queue_Entry;
+            queue.allocator = scan_pool_allocator;
+
+            root := copy_string(root_dir,, allocator = scan_pool_allocator);
+            array_add(*queue, .{ path = root, watch = true });
+            array_add(*dirs_to_watch, root);
+
+            cursor := 0;
+            while cursor < queue.count {
+                current := queue[cursor];
+                cursor += 1;
+
+                dirp: *P.DIR;
+                { auto_release_temp(); dirp = P.opendir(temp_c_string(current.path)); }
+                if !dirp continue;
+                defer P.closedir(dirp);
+
+                while true {
+                    entry := P.readdir(dirp);
+                    if !entry break;
+                    auto_release_temp();
+
+                    name := to_string(entry.d_name.data);
+                    if name == "." || name == ".." continue;
+                    full_path := ifx current.path == "/" then tprint("/%", name) else tprint("%/%", current.path, name);
+
+                    is_dir, is_reg, is_symlink: bool;
+                    if entry.d_type == {
+                        case .DIR;     is_dir = true;
+                        case .REG;     is_reg = true;
+                        case .LNK;
+                            is_symlink = true;
+                            st: P.stat_t;
+                            is_dir = P.stat(temp_c_string(full_path), *st) == 0 && P.S_ISDIR(st.st_mode);
+                        case .UNKNOWN;
+                            st: P.stat_t;
+                            if P.lstat(temp_c_string(full_path), *st) == 0 {
+                                if P.S_ISLNK(st.st_mode) {
+                                    is_symlink = true;
+                                    is_dir = P.stat(temp_c_string(full_path), *st) == 0 && P.S_ISDIR(st.st_mode);
+                                } else {
+                                    is_dir = P.S_ISDIR(st.st_mode);
+                                    is_reg = P.S_ISREG(st.st_mode);
+                                }
+                            }
+                        case; continue;
+                    }
+
+                    if is_dir {
+                        if !should_descend_into_dir(full_path) continue;
+                        copied := copy_string(full_path,, allocator = scan_pool_allocator);
+                        should_watch := current.watch && !is_symlink;
+                        if should_watch then array_add(*dirs_to_watch, copied);
+                        array_add(*queue, .{ path = copied, watch = should_watch });
+                        continue;
+                    }
+
+                    if is_symlink || !is_reg || should_ignore_file(full_path, check_for_zeroes_if_needed = false, known_regular_file = true) continue;
+                    copied := copy_string(full_path,, allocator = scan_pool_allocator);
+                    if table_find_pointer(*file_list_table, copied) continue;
+                    array_add(*files_to_scan, copied);
+                    table_add(*file_list_table, copied, true);
+                }
+            }
         }
-        if file.is_symlink return;
-        if should_ignore_file(file.full_name, check_for_zeroes_if_needed = false) return;
 
-        full_path := copy_string(file.full_name,, allocator=userdata);
-        if table_find_pointer(*file_list_table, full_path) return;
-        array_add(*files_to_scan, full_path);
-        table_add(*file_list_table, full_path, true);
+        for unique_project_dirs scan_directory_tree_linux(it, scan_pool_allocator);
+    } else {
+        maybe_add_file_to_scan_list :: (file: *File_Visit_Info, userdata: Allocator) {
+            if file.is_directory {
+                if !should_descend_into_dir(file.full_name) then file.descend_into_directory = false;
+                return;
+            }
+            if file.is_symlink return;
+            if should_ignore_file(file.full_name, check_for_zeroes_if_needed = false) return;
+
+            full_path := copy_string(file.full_name,, allocator=userdata);
+            if table_find_pointer(*file_list_table, full_path) return;
+            array_add(*files_to_scan, full_path);
+            table_add(*file_list_table, full_path, true);
+        }
+
+        for unique_project_dirs visit_files(it, recursive = true, scan_pool_allocator, maybe_add_file_to_scan_list, visit_directories = true);
     }
-
-    for unique_project_dirs visit_files(it, recursive = true, scan_pool_allocator, maybe_add_file_to_scan_list, visit_directories = true);
 
     return .STOP;  // don't need you no mo
 }
@@ -430,10 +533,7 @@ directory_scan_threadproc :: (group: *Thread_Group, thread: *Thread, work: *void
 
     for path : job.paths {
         auto_release_temp();
-        if should_ignore_file(path) continue;
-
-        success, buffer_data := load_buffer_data_from_file(path);
-        if success  array_add(*job.results, buffer_data);
+        if !probe_file_is_binary(path) then array_add(*job.results, path);
     }
 
     return .CONTINUE;
@@ -441,7 +541,7 @@ directory_scan_threadproc :: (group: *Thread_Group, thread: *Thread, work: *void
 
 Workspace_Scan_Job :: struct {
     paths: [] string;
-    results: [..] Buffer_Data;
+    results: [..] string;
 }
 
 file_list_thread_group:     Thread_Group;
@@ -453,6 +553,9 @@ scan_jobs: [] Workspace_Scan_Job;
 
 scan_memory_pool: Flat_Pool;
 files_to_scan: [..] string;
+#if OS == .LINUX {
+    dirs_to_watch: [..] string;
+}
 file_list_table: Table(string, bool);  // to avoid duplicates
 
 file_list_ready       := false;

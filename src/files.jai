@@ -163,7 +163,7 @@ is_file_binary :: (file_data: string) -> bool {
     return has_zeroes;
 }
 
-should_ignore_file :: (file_path: string, check_for_zeroes_if_needed := true) -> bool {
+should_ignore_file :: (file_path: string, check_for_zeroes_if_needed := true, known_regular_file := false) -> bool {
     #if OS == .WINDOWS {
         // Ignore case on Windows.
         // NOTE: assuming all the patterns in the config are pre-lowercased at config load time!
@@ -186,13 +186,10 @@ should_ignore_file :: (file_path: string, check_for_zeroes_if_needed := true) ->
     if explicitly_allowed return false;
 
     // If we haven't decided yet whether to ignore or allow, do some extra checks
-    extension, found_extension := get_extension(path);
-    if found_extension {
-        known, file_type := is_known_file_extension(extension);
-        if known {
-            if file_type == .text   return false;
-            if file_type == .binary return true;
-        }
+    known, file_type := is_known_file_extension_for_path(path);
+    if known {
+        if file_type == .text   return false;
+        if file_type == .binary return true;
     }
 
     #if OS != .WINDOWS {
@@ -213,11 +210,11 @@ should_ignore_file :: (file_path: string, check_for_zeroes_if_needed := true) ->
          * regular file.
          */
 
-        POSIX :: #import "POSIX";
-
-        stats: POSIX.stat_t;
-        if POSIX.stat(temp_c_string(path), *stats) < 0 return true;
-        if !POSIX.S_ISREG(stats.st_mode) return true;
+        if !known_regular_file {
+            POSIX :: #import "POSIX";
+            stats: POSIX.stat_t;
+            if POSIX.stat(temp_c_string(path), *stats) < 0 || !POSIX.S_ISREG(stats.st_mode) return true;
+        }
     }
 
     if !check_for_zeroes_if_needed return false;
@@ -242,6 +239,20 @@ is_known_file_extension :: inline (extension: string) -> bool, Known_Extension_F
     return ok, type;
 }
 
+is_known_file_extension_for_path :: (path: string) -> bool, Known_Extension_File_Type {
+    ext_greedy, found_greedy := get_extension(path, greedy = true);
+    if found_greedy {
+        known, type := is_known_file_extension(ext_greedy);
+        if known return true, type;
+    }
+    ext_last, found_last := get_extension(path, greedy = false);
+    if found_last && ext_last != ext_greedy {
+        known, type := is_known_file_extension(ext_last);
+        if known return true, type;
+    }
+    return false, .text;
+}
+
 
 #scope_file
 
@@ -251,17 +262,24 @@ known_extensions_table :: #run -> Table(string, Known_Extension_File_Type) {
     table: Table(string, Known_Extension_File_Type);
 
     text_file_extensions :: string.[
-        "jai", "c", "cpp", "h", "hpp", "cc", "cs", "d", "txt", "md", "ini", "csv", "go", "log",
-        "sql", "py", "m", "html", "xml", "plist", "js", "jsx", "ts", "tsx", "json", "yml",
-        "yaml", "toml", "zig", "odin", "focus-config", "focus-theme",
+        "jai", "c", "cpp", "h", "hpp", "cc", "hh", "cxx", "hxx", "inl", "cs", "d", "txt", "md", "ini", "csv",
+        "go", "log", "sql", "py", "m", "mm", "html", "htm", "xml", "xsd", "plist", "js", "jsx", "ts", "tsx",
+        "json", "yml", "yaml", "toml", "zig", "odin", "focus-config", "focus-theme",
+        "sh", "bash", "zsh", "mk", "mak", "make", "in", "spec", "idl", "rc", "def", "patch", "diff",
+        "svg", "css", "scss", "vue", "rs", "lua", "luau", "java", "vala", "vapi", "dart", "swift",
+        "glsl", "vert", "frag", "geom", "comp", "hlsl", "fx", "S", "s", "asm", "po", "pot", "build",
+        "manifest", "cmake", "nix", "rb", "php", "pl", "pm", "kt", "kts", "scala", "hs", "ml", "mli",
+        "el", "vim", "conf", "cfg", "rst", "adoc", "tex", "bat", "cmd", "ps1", "meson", "gql", "graphql",
     ];
     for text_file_extensions  table_add(*table, it, .text);
 
     binary_extensions :: string.[
-        "exe", "pdb", "ttf", "otf", "eot", "woff", "dll", "lib", "dylib", "so", "a", "o", "pdf",
-        "jpg", "png", "gif", "jpeg", "ico", "tif", "tiff", "tga", "bmp", "webp", "mp3", "wav", "ogg",
-        "wma", "blend", "blend1", "obj", "fbx", "dae", "3ds", "dat", "msh2", "mpg", "mpeg", "psd", "codex",
-        "webm", "zip", "rar", "7z", "bin", "sys", "iso", "nib", "exp", "pyc", "rpyc", "DS_Store", "dmg",
+        "exe", "pdb", "ttf", "ttc", "otf", "eot", "woff", "woff2", "dll", "lib", "dylib", "so", "a", "o", "obj",
+        "pdf", "jpg", "png", "gif", "jpeg", "ico", "cur", "ani", "icns", "tif", "tiff", "tga", "bmp", "webp",
+        "mp3", "wav", "ogg", "wma", "blend", "blend1", "fbx", "dae", "3ds", "dat", "msh2", "mpg", "mpeg",
+        "psd", "codex", "webm", "zip", "rar", "7z", "gz", "xz", "bz2", "zst", "tar", "bin", "sys", "iso",
+        "nib", "exp", "pyc", "pyo", "rpyc", "DS_Store", "dmg", "mo", "gmo", "wasm", "class", "jar",
+        "db", "sqlite", "sqlite3", "ko", "elf", "cpio", "ext4", "erofs", "img", "ppm", "pch", "gch",
     ];
     for binary_extensions  table_add(*table, it, .binary);
 
@@ -348,6 +366,19 @@ path_is_missing :: (path: string) -> bool {
 
         error := P.errno();
         return error == P.ENOENT || error == P.ENOTDIR;
+    }
+}
+
+is_symlink_path :: (path: string) -> bool {
+    #if OS == .WINDOWS {
+        W :: #import "Windows";
+        attributes := W.GetFileAttributesW(utf8_to_wide(path,, temp));
+        return attributes != W.INVALID_FILE_ATTRIBUTES && (attributes & W.FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    } else {
+        P :: #import "POSIX";
+        stats: P.stat_t;
+        if P.lstat(temp_c_string(path), *stats) < 0 return false;
+        return P.S_ISLNK(stats.st_mode);
     }
 }
 
@@ -615,6 +646,27 @@ init_file_tables :: () {
 forget_ignore_table :: () {
     reset_file_filter_cache();
     table_reset_threadsafe(*ignore_table);
+}
+
+file_needs_binary_probe :: (file_path: string) -> needs_probe: bool, is_binary: bool {
+    path := #ifx OS == .WINDOWS then to_lower_copy(file_path,, temp) else file_path;
+    if context.config.workspace.allow {
+        found, should_ignore := table_find_threadsafe(*ignore_table, path);
+        if found && !should_ignore return false, false;
+    }
+    known, file_type := is_known_file_extension_for_path(path);
+    if known return false, file_type == .binary;
+
+    checked, is_binary := table_find_threadsafe(*binary_files_table, path);
+    if checked return false, is_binary;
+    return true, false;
+}
+
+probe_file_is_binary :: (file_path: string) -> bool {
+    path := #ifx OS == .WINDOWS then to_lower_copy(file_path,, temp) else file_path;
+    found_zeroes := read_a_chunk_of_file_and_scan_for_zeroes(file_path);
+    table_set_threadsafe(*binary_files_table, path, found_zeroes);
+    return found_zeroes;
 }
 
 #scope_file

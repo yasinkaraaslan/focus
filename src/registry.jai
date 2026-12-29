@@ -37,15 +37,24 @@ register_new_buffer :: () -> Buffer_Id, buffer: *Buffer {
     return buffer_id, buffer;
 }
 
+buffers_table_set :: (buffer: *Buffer, full_path: string) {
+    buffers_table_remove(buffer);
+    key := copy_string(full_path,, focus_allocator);
+    buffer.buffers_table_key = key;
+    table_add(*buffers_table, key, buffer.id);
+}
+
+buffers_table_remove :: (buffer: *Buffer) {
+    if !buffer.buffers_table_key return;
+    table_remove(*buffers_table, buffer.buffers_table_key);
+    free(buffer.buffers_table_key,, focus_allocator);
+    buffer.buffers_table_key = "";
+}
+
 remove_buffer :: (id: Buffer_Id) {
     assert(buffer_snapshot_users == 0);
     buffer := get_buffer(id);
-    for mapped_id, path : buffers_table {
-        if mapped_id != id continue;
-        remove mapped_id;
-        free(path);
-        break;
-    }
+    buffers_table_remove(buffer);
     _, locator := table_remove(*buffer_locators, id);
     free_buffer(buffer);
     bucket_array_remove(*open_buffers, locator);

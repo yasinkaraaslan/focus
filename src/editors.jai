@@ -2599,6 +2599,7 @@ find_or_create_editor :: (buffer_id: Buffer_Id, unwanted_existing_editors: [] Ed
     add(*editor.cursors, Cursor.{});
 
     buffer := get_buffer(buffer_id);
+    ensure_buffer_loaded(buffer);
 
     buffer.num_editors_open += 1;
 
@@ -2869,7 +2870,7 @@ select_word_or_create_another_cursor :: (using editor: *Editor, buffer: Buffer) 
         buffer_str := to_string(buffer.bytes);
 
         search_func: (s: string, substring: string, start_index := 0) -> s64;
-        search_func = ifx search_whole_words && is_all_word_chars(selected_text) then find_index_from_left_whole_word else find_index_from_left;
+        search_func = ifx search_whole_words && is_all_word_chars(selected_text) then find_index_from_left_whole_word else fast_find_index_from_left;
 
         // Search from the main cursor downwards, possibly with a wraparound
         start_offset := get_selection(cursors[main_cursor]).end;
@@ -3000,7 +3001,7 @@ select_all_occurrences :: (using editor: *Editor, buffer: Buffer, search_str := 
     // Begin search from the main cursor downwards with a wraparound
     buffer_str    := to_string(buffer.bytes);
     selected_text := ifx !search_str then get_selected_string(cursors[main_cursor], buffer) else search_str;
-    search_func   := ifx !search_str && search_whole_words && is_all_word_chars(selected_text) then find_index_from_left_whole_word else find_index_from_left;
+    search_func   := ifx !search_str && search_whole_words && is_all_word_chars(selected_text) then find_index_from_left_whole_word else fast_find_index_from_left;
     initial       := get_selection(cursors[main_cursor]);
     offset        := cast(s64) initial.end;
     wrapped       := false;
@@ -3185,13 +3186,15 @@ undo :: (editor: *Editor, buffer: *Buffer) {
         return;  // let people hit undo again to see the changes for more visual feedback
     }
 
-    // Revert edits in the backwards order
-    for < e : edit_group.edits {
-        if #complete e.type == {
-            case .delete;      using e.delete;       insert_string_raw(buffer, offset_range.start, old_bytes);
-            case .replace;     using e.replace;      replace_range_raw(buffer, offset_range.start, offset_range.start + xx new_bytes.count, old_bytes);
-            case .insert;      using e.insert;       delete_range_raw (buffer, offset, offset + cast(s32) new_bytes.count);
-            case .insert_char; using e.insert_char;  delete_range_raw (buffer, offset, offset + cast(s32)char.count);
+    // Revert edits in the backwards order (O(N) batch fast path for monotonic edit groups)
+    if !apply_edit_group_batch_raw(buffer, edit_group.edits, reverse = true) {
+        for < e : edit_group.edits {
+            if #complete e.type == {
+                case .delete;      using e.delete;       insert_string_raw(buffer, offset_range.start, old_bytes);
+                case .replace;     using e.replace;      replace_range_raw(buffer, offset_range.start, offset_range.start + xx new_bytes.count, old_bytes);
+                case .insert;      using e.insert;       delete_range_raw (buffer, offset, offset + cast(s32) new_bytes.count);
+                case .insert_char; using e.insert_char;  delete_range_raw (buffer, offset, offset + cast(s32)char.count);
+            }
         }
     }
 
@@ -3213,13 +3216,15 @@ redo :: (editor: *Editor, buffer: *Buffer) {
         return;  // let people hit undo again to see the changes for more visual feedback
     }
 
-    // Replay edits in the normal order
-    for e : edit_group.edits {
-        if #complete e.type == {
-            case .delete;      using e.delete;      delete_range_raw (buffer, offset_range.start, offset_range.end);
-            case .replace;     using e.replace;     replace_range_raw(buffer, offset_range.start, offset_range.end, new_bytes);
-            case .insert;      using e.insert;      insert_string_raw(buffer, offset, new_bytes);
-            case .insert_char; using e.insert_char; insert_string_raw(buffer, offset, to_string(*char));
+    // Replay edits in the normal order (O(N) batch fast path for monotonic edit groups)
+    if !apply_edit_group_batch_raw(buffer, edit_group.edits, reverse = false) {
+        for e : edit_group.edits {
+            if #complete e.type == {
+                case .delete;      using e.delete;      delete_range_raw (buffer, offset_range.start, offset_range.end);
+                case .replace;     using e.replace;     replace_range_raw(buffer, offset_range.start, offset_range.end, new_bytes);
+                case .insert;      using e.insert;      insert_string_raw(buffer, offset, new_bytes);
+                case .insert_char; using e.insert_char; insert_string_raw(buffer, offset, to_string(*char));
+            }
         }
     }
 
@@ -3481,7 +3486,9 @@ move_to_file_end :: (editor: *Editor, buffer: Buffer) {
     editor.cursor_moved = true;
 }
 
-move_to_matching_bracket :: (using editor: *Editor, buffer: Buffer, keep_selection: bool) {
+move_to_matching_bracket :: (using editor: *Editor, buffer: *Buffer, keep_selection: bool) {
+    if buffer_needs_tokenizing(buffer.*) then retokenize(buffer);
+
     for * cursor : cursors {
         pos: s32 = -1;
         if is_bracket(buffer, cursor.pos) {
@@ -3775,15 +3782,16 @@ indent_lines :: (editor: *Editor, buffer: *Buffer) {
     // Find lines which will be affected (we don't want to indent the same line more than once if it has more than 1 cursor on it)
     line_starts, last_line_end_offset := get_line_starts_for_lines_with_cursors_tmp(editor, buffer);
 
-    // Indent cursors
+    // Indent cursors (O(C + L) two-pointer pass since both cursors and line_starts are sorted)
+    pos_line_idx := 0;
+    sel_line_idx := 0;
     for * cursor : editor.cursors {
         pos := cursor.pos;
         sel := cursor.sel;
-        for line_start : line_starts {
-            if line_start <= pos then cursor.pos += cast(s32) spaces.count;
-            if line_start <= sel then cursor.sel += cast(s32) spaces.count;
-            if line_start > pos && line_start > sel break;
-        }
+        while pos_line_idx < line_starts.count && line_starts[pos_line_idx] <= pos  pos_line_idx += 1;
+        while sel_line_idx < line_starts.count && line_starts[sel_line_idx] <= sel  sel_line_idx += 1;
+        cursor.pos += cast(s32) (pos_line_idx * spaces.count);
+        cursor.sel += cast(s32) (sel_line_idx * spaces.count);
         cursor.col_wanted += tab_size;
     }
 
@@ -3811,13 +3819,20 @@ unindent_lines :: (editor: *Editor, buffer: *Buffer) {
     line_starts, last_line_end_offset := get_line_starts_for_lines_with_cursors_tmp(editor, buffer);
     array_add(*line_starts, last_line_end_offset);
 
-    // Remove spaces and keep a running offset delta to unindent cursors
-    // (properly handle the case when cursor is in the deleted range)
+    // Remove spaces and record per-line removals for an O(L + C) cursor adjustment pass
     b: String_Builder;  // not using the temp allocator because the string may be too large
-    spaces_removed := 0;
-    for 0..line_starts.count-2 {
+    num_lines := line_starts.count - 1;
+    removed_per_line := NewArray(max(num_lines, 0), s32, initialize = false,, temp);
+    prefix_removed   := NewArray(max(num_lines, 0), s32, initialize = false,, temp);
+    spaces_removed: s32 = 0;
+
+    for 0..num_lines-1 {
+        prefix_removed[it] = spaces_removed;
         start, end := line_starts[it], line_starts[it+1];
-        if start >= buffer.bytes.count continue;
+        if start >= buffer.bytes.count {
+            removed_per_line[it] = 0;
+            continue;
+        }
         spaces_at_line_start: s32 = 0;
         if buffer.bytes[start] == #char "\t" {
             // When seeing a tab, just remove it (and do nothing else)
@@ -3828,14 +3843,26 @@ unindent_lines :: (editor: *Editor, buffer: *Buffer) {
                 spaces_at_line_start += 1;
             }
         }
-        adjusted_start := start - spaces_removed;
-        for * cursor : editor.cursors {
-            if cursor.pos > adjusted_start then cursor.pos -= xx min(cursor.pos - adjusted_start, spaces_at_line_start);
-            if cursor.sel > adjusted_start then cursor.sel -= xx min(cursor.sel - adjusted_start, spaces_at_line_start);
-        }
+        removed_per_line[it] = spaces_at_line_start;
         new_start := start + spaces_at_line_start;
         append(*b, cast(string) to_view(buffer.bytes, new_start, end-new_start));
         spaces_removed += spaces_at_line_start;
+    }
+
+    if num_lines > 0 {
+        adjust_offset :: (orig: s32, line_starts: [] s32, removed_per_line: [] s32, prefix_removed: [] s32, idx: *int) -> s32 {
+            num_lines := removed_per_line.count;
+            while idx.* + 1 < num_lines && line_starts[idx.* + 1] < orig  idx.* += 1;
+            if line_starts[idx.*] >= orig return orig;
+            return orig - prefix_removed[idx.*] - min(orig - line_starts[idx.*], removed_per_line[idx.*]);
+        }
+
+        pos_idx := 0;
+        sel_idx := 0;
+        for * cursor : editor.cursors {
+            cursor.pos = adjust_offset(cursor.pos, line_starts, removed_per_line, prefix_removed, *pos_idx);
+            cursor.sel = adjust_offset(cursor.sel, line_starts, removed_per_line, prefix_removed, *sel_idx);
+        }
     }
     new_str := builder_to_string(*b);
     defer free(new_str);

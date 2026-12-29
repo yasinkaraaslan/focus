@@ -100,34 +100,79 @@ advance_to_next_line :: inline (s: *string) {
     }
 }
 
-// @Speed: this is even slower than the standard find_index_from_left
+fast_find_index_from_left :: (s: string, substring: string, start_index := 0) -> s64 {
+    if !substring || start_index < 0 return -1;
+    n := substring.count;
+    if start_index + n > s.count return -1;
+    if n == 1 return find_index_from_left(s, substring[0], start_index);
+
+    first := substring[0];
+    last_idx := n - 1;
+    last := substring[last_idx];
+    limit := s.count - n;
+
+    search_slice := string.{ count = limit + 1, data = s.data };
+    pos := start_index;
+    while pos <= limit {
+        idx := find_index_from_left(search_slice, first, pos);
+        if idx < 0 return -1;
+        if s.data[idx + last_idx] == last {
+            if n == 2 || memcmp(s.data + idx + 1, substring.data + 1, n - 2) == 0 return idx;
+        }
+        pos = idx + 1;
+    }
+
+    return -1;
+}
+
 // NOTE: this function assumes that the substring contains only word chars,
 // otherwise it doesn't make sense to call it
 find_index_from_left_whole_word :: (s: string, substring: string, start_index := 0) -> s64 {
-    if !substring return -1;
+    if !substring || start_index < 0 return -1;
 
-    for i : start_index .. s.count - substring.count {
-        t := slice(s, i, substring.count);
-        if t == substring {
-            // Check the char on the right
-            right := slice(s, i + substring.count, 4);
-            if right {
+    pos := start_index;
+    while true {
+        i := fast_find_index_from_left(s, substring, pos);
+        if i < 0 return -1;
+
+        // Check the char on the right
+        right_ok := true;
+        if i + substring.count < s.count {
+            b := s[i + substring.count];
+            if b < 0x80 {
+                right_ok = !is_word_char(b);
+            } else {
+                right := slice(s, i + substring.count, min(4, s.count - (i + substring.count)));
                 next_char, success := utf8_next_character(*right);
-                if success == .CONVERSION_OK && is_word_char(next_char) continue;  // not a whole word
+                if success == .CONVERSION_OK && is_word_char(next_char) then right_ok = false;
             }
-
-            // Check the char on the left
-            for j : max(i-2, start_index) .. i-1  {
-                // We check the last 2 bytes and try to get a valid utf8 character in 2 attempts.
-                // @limitation: this will not match utf8 sequences longer than 2 bytes, but our current
-                // word chars are maximum 2 bytes long.
-                left := slice(s, j, i - j);
-                char, byte_len, result := character_utf8_to_utf32(left.data, left.count);
-                if result == .CONVERSION_OK && byte_len == left.count && is_word_char(char) continue i;  // not a whole word
-            }
-
-            return i;
         }
+
+        if right_ok {
+            // Check the char on the left
+            left_ok := true;
+            if i > start_index {
+                b := s[i - 1];
+                if b < 0x80 {
+                    left_ok = !is_word_char(b);
+                } else {
+                    for j : max(i - 2, start_index) .. i - 1 {
+                        // We check the last 2 bytes and try to get a valid utf8 character in 2 attempts.
+                        // @limitation: this will not match utf8 sequences longer than 2 bytes, but our current
+                        // word chars are maximum 2 bytes long.
+                        left := slice(s, j, i - j);
+                        char, byte_len, result := character_utf8_to_utf32(left.data, left.count);
+                        if result == .CONVERSION_OK && byte_len == left.count && is_word_char(char) {
+                            left_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if left_ok return i;
+        }
+
+        pos = i + 1;
     }
 
     return -1;
@@ -243,11 +288,55 @@ kmp_find_index_from_left :: (str: string, needle: string, table: [] int) -> s64 
 }
 
 find_index_from_left_nocase :: (s: string, substring: string, start_index := 0) -> s64 {
-    if !substring return -1;
+    if !substring || start_index < 0 return -1;
+    n := substring.count;
+    if start_index + n > s.count return -1;
 
-    for i: start_index..s.count-substring.count {
-        t := slice(s, i, substring.count);
-        if equal_nocase(t, substring) return i;
+    first := to_lower(substring[0]);
+    first_fold: u8 = ifx is_lower(first) then cast(u8) 0x20 else 0;
+    last_idx := n - 1;
+    last := to_lower(substring[last_idx]);
+    last_fold: u8 = ifx is_lower(last) then cast(u8) 0x20 else 0;
+    limit := s.count - n;
+
+    i := start_index;
+    #if CPU == .X64 {
+        // For ASCII letters (first_fold == 0x20), (byte | 0x20) == lower_letter iff byte is that letter in either case;
+        // for non-letters (first_fold == 0), (byte | 0) == first matches the exact byte.
+        #asm {
+            pxor.x   zeroes:, zeroes;
+            movd     needle_vec:, first;
+            pshufb.x needle_vec, zeroes;
+            movd     mask_vec:, first_fold;
+            pshufb.x mask_vec, zeroes;
+        }
+        while i + 16 <= limit + 1 {
+            point := s.data + i;
+            bits: u32 = ---;
+            #asm {
+                movdqu.x   chunk:, [point];
+                por.x      chunk, mask_vec;
+                pcmpeqb.x  chunk, needle_vec;
+                pmovmskb.x bits, chunk;
+            }
+            while bits {
+                bit: u32 = ---;
+                #asm { bsf.d bit, bits; }
+                idx := i + cast(s64) bit;
+                if (s.data[idx + last_idx] | last_fold) == last {
+                    if n <= 2 || equal_nocase(to_string(s.data + idx + 1, n - 2), to_string(substring.data + 1, n - 2)) return idx;
+                }
+                bits &= bits - 1;
+            }
+            i += 16;
+        }
+    }
+
+    while i <= limit {
+        if (s.data[i] | first_fold) == first && (s.data[i + last_idx] | last_fold) == last {
+            if n <= 2 || equal_nocase(to_string(s.data + i + 1, n - 2), to_string(substring.data + 1, n - 2)) return i;
+        }
+        i += 1;
     }
 
     return -1;

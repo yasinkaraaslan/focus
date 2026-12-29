@@ -384,30 +384,30 @@ get_selected_string :: (cursor: Cursor, buffer: Buffer) -> string {
 }
 
 remove_crlf_in_place :: (bytes: *[] u8) -> bytes_removed: s64 {
-    dst := bytes.data;
-    src := bytes.data;
-    end := bytes.data + bytes.count;
-    cursor := bytes.data;
+    if !bytes.count return 0;
+    s := string.{ count = bytes.count, data = bytes.data };
+    first_cr := find_index_from_left(s, #char "\r");
+    if first_cr < 0 return 0;
 
-    // @Speed TODO: should probably use SIMD
-    // Remove all CR's in one pass
-    while cursor < end {
-        byte := cursor.*;
-        if byte == #char "\r" {
-            count := cursor - src;
-            focus_memcpy(dst, src, count);
+    dst := bytes.data + first_cr;
+    pos := first_cr + 1;
+    while pos < bytes.count {
+        next_cr := find_index_from_left(s, #char "\r", pos);
+        if next_cr < 0 {
+            count := bytes.count - pos;
+            if count > 0 then focus_memcpy(dst, bytes.data + pos, count);
             dst += count;
-            cursor += 1;
-            src = cursor;
-            continue;
+            break;
         }
-        cursor += 1;
+        count := next_cr - pos;
+        if count > 0 {
+            focus_memcpy(dst, bytes.data + pos, count);
+            dst += count;
+        }
+        pos = next_cr + 1;
     }
-    // Copy the remaining bit
-    count := cursor - src;
-    focus_memcpy(dst, src, count);
 
-    new_count := dst + count - bytes.data;
+    new_count := dst - bytes.data;
     bytes_removed := bytes.count - new_count;
     bytes.count = new_count;
 
@@ -505,30 +505,50 @@ rescan_for_wrapped_lines :: (editor: *Editor, buffer: Buffer) {
     add(*editor.wrapped_line_starts, 0);  // first line
 
     max_width_in_chars := ifx editor.last_width_in_chars > 0 then editor.last_width_in_chars else S32_MAX;
-    current_line_width := 0;
 
-    i: s32 = 0;
+    wrap_range :: (start: s32, end: s32) #expand {
+        current_line_width := 0;
+        i := start;
+        while i < end {
+            byte := buffer.bytes[i];
+            this_char_index := i;
 
-    // @Speed: This runs for each character. Ugh
-    while i < buffer.bytes.count {
-        byte := buffer.bytes[i];
-        this_char_index := i;
+            if byte == #char "\t" {  // I hate tabs
+                current_line_width += tab_size - current_line_width % tab_size;
+                i += 1;
+            } else {
+                if byte != #char "\n" current_line_width += 1;  // don't count newlines towards the width to avoid wrapping them
+                i += 1 + trailingBytesForUTF8[byte];
+            }
 
-        if byte == #char "\t" {  // I hate tabs
-            current_line_width += tab_size - current_line_width % tab_size;
-            i += 1;
-        } else {
-            if byte != #char "\n" current_line_width += 1;  // don't count newlines towards the width to avoid wrapping them
-            i += 1 + trailingBytesForUTF8[byte];
+            if current_line_width > max_width_in_chars {
+                add(*editor.wrapped_line_starts, this_char_index);
+                current_line_width = 1;
+            } else if byte == #char "\n" {
+                add(*editor.wrapped_line_starts, i);
+                current_line_width = 0;
+            }
         }
+    }
 
-        if current_line_width > max_width_in_chars {
-            add(*editor.wrapped_line_starts, this_char_index);
-            current_line_width = 1;
-        } else if byte == #char "\n" {
-            add(*editor.wrapped_line_starts, i);
-            current_line_width = 0;
+    if buffer.line_starts.count >= 2 && !buffer.dirty {
+        for line_idx : 0 .. buffer.line_starts.count - 2 {
+            start := buffer.line_starts[line_idx];
+            next_start := buffer.line_starts[line_idx + 1];
+            has_newline := next_start > start && buffer.bytes[next_start - 1] == #char "\n";
+            line_len := (ifx has_newline then next_start - 1 else next_start) - start;
+
+            // A short line with no tabs cannot wrap (each non-tab char is 1 column and >= 1 byte).
+            if line_len <= max_width_in_chars &&
+               (line_len * tab_size <= max_width_in_chars || find_index_from_left(to_string(buffer.bytes.data + start, line_len), #char "\t") < 0) {
+                if has_newline then add(*editor.wrapped_line_starts, next_start);
+                continue;
+            }
+
+            wrap_range(start, next_start);
         }
+    } else {
+        wrap_range(0, cast(s32) buffer.bytes.count);
     }
 
     add(*editor.wrapped_line_starts, cast(s32) buffer.bytes.count);  // last line
@@ -797,9 +817,8 @@ save_buffer_to_file :: (buffer: *Buffer, file_path: string) {
             assert(buffer.id != existing_buffer_id, "Buffer without a file was added to the buffer table. This is a bug.");
             // The user chose to save the buffer into an existing file. OK.
             // Mark the old buffer as deleted and use the new one
-            removed := table_remove(*buffers_table, file_path);
-            assert(removed, "For some reason table_remove failed. This is a very unexpected bug.");
             existing_buffer := get_buffer(existing_buffer_id);
+            buffers_table_remove(existing_buffer);
             existing_buffer.deleted  = true;
             existing_buffer.modified = false;
             existing_buffer.modified_on_disk = false;
@@ -807,7 +826,7 @@ save_buffer_to_file :: (buffer: *Buffer, file_path: string) {
             reroute_editors_to_new_buffer(existing_buffer_id, buffer.id);
         }
 
-        table_add(*buffers_table, copy_string(file_path), buffer.id);
+        buffers_table_set(buffer, file_path);
 
         save_buffer(buffer, overwrite = true);
     } else {
@@ -1034,15 +1053,9 @@ strip_trailing_whitespace :: (using buffer: *Buffer, except_lines_with_cursor :=
     // Any other editors will be handled by the edit notifications
     cursor_positions := remember_cursor_positions(buffer.id);
 
-    // Apply the delete edits
-    offset_difference: s32 = 0;
-    for delete_edits {
-        range := it;
-        range.start -= offset_difference;
-        range.end   -= offset_difference;
-        delete_range(buffer, range);
-        offset_difference += range.end - range.start;
-    }
+    batch := NewArray(delete_edits.count, Replace_Edit, initialize = false,, temp);
+    for delete_edits  batch[it_index] = .{ range = it, new_string = "" };
+    apply_batch_edits(buffer, batch);
 
     restore_cursor_positions(buffer.id, cursor_positions);
     refresh_all_editors_for_buffer(buffer.id);
@@ -1097,18 +1110,9 @@ indentation_convert_to_tabs_for_buffer :: (buffer: *Buffer) {
         });
     }
 
-    // Apply the edits
+    // Apply the edits in a single O(N) pass
     cursor_positions := remember_cursor_positions(buffer.id);
-
-    offset_difference: s32 = 0;
-    for edit : replace_edits {
-        range := edit.range;
-        range.start += offset_difference;
-        range.end   += offset_difference;
-        replace_range(buffer, range, edit.new_string);
-        offset_difference += cast(s32) edit.new_string.count - (range.end - range.start);
-    }
-
+    apply_batch_edits(buffer, replace_edits);
     restore_cursor_positions(buffer.id, cursor_positions);
     refresh_all_editors_for_buffer(buffer.id);
 
@@ -1136,24 +1140,145 @@ indentation_convert_to_spaces_for_buffer :: (buffer: *Buffer) {
         });
     }
 
-    // Apply the edits
+    // Apply the edits in a single O(N) pass
     cursor_positions := remember_cursor_positions(buffer.id);
-
-    offset_difference: s32 = 0;
-    for edit : replace_edits {
-        range := edit.range;
-        range.start += offset_difference;
-        range.end   += offset_difference;
-        replace_range(buffer, range, edit.new_string);
-        offset_difference += cast(s32) edit.new_string.count - (range.end - range.start);
-    }
-
+    apply_batch_edits(buffer, replace_edits);
     restore_cursor_positions(buffer.id, cursor_positions);
     refresh_all_editors_for_buffer(buffer.id);
 
     buffer_settings := get_settings(buffer);
     buffer.indentation.type = .spaces;
     buffer.indentation.size = cast(u8) buffer_settings.tab_size;
+}
+
+apply_sorted_replace_edits_raw :: (buffer: *Buffer, ops: [] Replace_Edit, total_delta: s64, reverse_notify := false) {
+    old_len := buffer.bytes.count;
+    new_size := cast(s64) old_len + total_delta;
+    new_data: *u8 = ifx new_size > 0 then cast(*u8) alloc(new_size,, focus_allocator) else null;
+
+    src_pos: s32 = 0;
+    dst_pos: s64 = 0;
+    for op : ops {
+        gap := op.range.start - src_pos;
+        if gap > 0 { focus_memcpy(new_data + dst_pos, buffer.bytes.data + src_pos, gap); dst_pos += gap; }
+        if op.new_string.count > 0 { focus_memcpy(new_data + dst_pos, op.new_string.data, op.new_string.count); dst_pos += op.new_string.count; }
+        src_pos = op.range.end;
+    }
+    tail := old_len - src_pos;
+    if tail > 0 { focus_memcpy(new_data + dst_pos, buffer.bytes.data + src_pos, tail); dst_pos += tail; }
+    assert(dst_pos == new_size);
+
+    lock(*buffer.content_lock);
+    free(buffer.bytes.data,, focus_allocator);
+    buffer.bytes.data      = new_data;
+    buffer.bytes.count     = cast(s32) new_size;
+    buffer.bytes.allocated = cast(s32) new_size;
+    buffer.content_revision += 1;
+    unlock(*buffer.content_lock);
+
+    if reverse_notify {
+        for < op : ops  add_edit_notification(buffer, op.range.start, op.range.end - op.range.start, op.new_string.count);
+    } else {
+        offset_delta: s32 = 0;
+        for op : ops {
+            old_span := op.range.end - op.range.start;
+            add_edit_notification(buffer, op.range.start + offset_delta, old_span, op.new_string.count);
+            offset_delta += cast(s32) op.new_string.count - old_span;
+        }
+    }
+
+    buffer.dirty = true;
+}
+
+apply_batch_edits :: (buffer: *Buffer, edits: [] Replace_Edit) {
+    if !edits return;
+
+    effective: [..] Replace_Edit;
+    effective.allocator = temp;
+    array_reserve(*effective, edits.count);
+
+    old_len := buffer.bytes.count;
+    total_delta: s64 = 0;
+    prev_end: s32 = -1;
+    can_batch := true;
+
+    for edit : edits {
+        if edit.range.start < 0 || edit.range.end < edit.range.start || edit.range.end > old_len { can_batch = false; break; }
+        if cast(string) to_view(buffer.bytes, edit.range.start, edit.range.end - edit.range.start) == edit.new_string continue;
+        if prev_end >= 0 && edit.range.start < prev_end { can_batch = false; break; }
+        prev_end = edit.range.end;
+        total_delta += cast(s64) edit.new_string.count - cast(s64) (edit.range.end - edit.range.start);
+        array_add(*effective, edit);
+    }
+    if !effective return;
+
+    if !can_batch || effective.count <= 2 {
+        offset_delta: s32 = 0;
+        for edit : effective {
+            range := Offset_Range.{ edit.range.start + offset_delta, edit.range.end + offset_delta };
+            if !edit.new_string               then delete_range(buffer, range);
+            else if range.start == range.end  then insert_string_at_offset(buffer, range.start, edit.new_string);
+            else                                   replace_range(buffer, range, edit.new_string);
+            offset_delta += cast(s32) edit.new_string.count - (range.end - range.start);
+        }
+        return;
+    }
+
+    offset_delta: s32 = 0;
+    for edit : effective {
+        adj_start := edit.range.start + offset_delta;
+        adj_end   := edit.range.end   + offset_delta;
+        old_str   := cast(string) to_view(buffer.bytes, edit.range.start, edit.range.end - edit.range.start);
+        if !edit.new_string                      then new_delete_edit(buffer, adj_start, adj_end, old_str);
+        else if edit.range.start == edit.range.end then new_insert_edit(buffer, adj_start, edit.new_string);
+        else                                          new_replace_edit(buffer, adj_start, adj_end, old_str, edit.new_string);
+        offset_delta += cast(s32) edit.new_string.count - (edit.range.end - edit.range.start);
+    }
+
+    apply_sorted_replace_edits_raw(buffer, effective, total_delta);
+}
+
+apply_edit_group_batch_raw :: (buffer: *Buffer, edits: [] Buffer.Edit, reverse: bool) -> handled: bool {
+    if edits.count <= 4 return false;
+
+    auto_release_temp();
+    ops := NewArray(edits.count, Replace_Edit, initialize = false,, temp);
+    old_len := buffer.bytes.count;
+    total_delta: s64 = 0;
+    prev_end: s32 = -1;
+    running_delta: s32 = 0;
+
+    for * e, idx : edits {
+        start, end: s32;
+        rep: string;
+        if reverse {
+            if #complete e.type == {
+                case .delete;      start = e.delete.offset_range.start;  end = start;                                       rep = e.delete.old_bytes;
+                case .replace;     start = e.replace.offset_range.start; end = start + cast(s32) e.replace.new_bytes.count; rep = e.replace.old_bytes;
+                case .insert;      start = e.insert.offset;              end = start + cast(s32) e.insert.new_bytes.count;  rep = "";
+                case .insert_char; start = e.insert_char.offset;         end = start + cast(s32) e.insert_char.char.count;  rep = "";
+            }
+        } else {
+            adj_start, del_len: s32;
+            if #complete e.type == {
+                case .delete;      adj_start = e.delete.offset_range.start;  del_len = e.delete.offset_range.end - adj_start;  rep = "";
+                case .replace;     adj_start = e.replace.offset_range.start; del_len = e.replace.offset_range.end - adj_start; rep = e.replace.new_bytes;
+                case .insert;      adj_start = e.insert.offset;              del_len = 0;                                      rep = e.insert.new_bytes;
+                case .insert_char; adj_start = e.insert_char.offset;         del_len = 0;                                      rep = to_string(*e.insert_char.char);
+            }
+            start = adj_start - running_delta;
+            end   = start + del_len;
+            running_delta += cast(s32) rep.count - del_len;
+        }
+        if start < 0 || end < start || end > old_len || (idx > 0 && start <= prev_end) return false;
+        prev_end = end;
+        ops[idx] = .{ range = .{ start, end }, new_string = rep };
+        total_delta += cast(s64) rep.count - cast(s64) (end - start);
+    }
+
+    if cast(s64) old_len + total_delta < 0 return false;
+    apply_sorted_replace_edits_raw(buffer, ops, total_delta, reverse_notify = reverse);
+    return true;
 }
 
 action_convert_buffer_to_crlf :: (buffer: *Buffer) {
@@ -1325,23 +1450,121 @@ load_buffer_data_from_file :: (path: string) -> success: bool, Buffer_Data {
     buffer_data.hash = calculate_hash(to_view(buffer_data.bytes));
 
     rescan_for_lines_no_lock(*buffer_data);
-    retokenize_no_lock(*buffer_data);
+    buffer_data.needs_tokenizing = buffer_data.lang != .Plain_Text;
+    buffer_data.content_loaded = true;
 
     return true, buffer_data;
 }
 
+register_hollow_buffer :: (path: string) -> Buffer_Id {
+    buffer_id, buffer := register_new_buffer();
+    buffers_table_set(buffer, path);
+
+    buffer.file = get_file_info_from_full_path(copy_string(path,, focus_allocator));
+    buffer.lang = get_lang_from_path(path);
+    buffer.has_file = true;
+    buffer.content_loaded = false;
+    buffer.needs_tokenizing = false;
+
+    buffer.indentation.type = get_default_indent_using(buffer);
+    buffer.indentation.size = 0;
+
+    return buffer.id;
+}
+
+ensure_buffer_loaded :: inline (buffer: *Buffer) {
+    if buffer.content_loaded || !buffer.has_file || !buffer.file.full_path return;
+    load_hollow_buffer(buffer);
+}
+
+load_hollow_buffer :: (buffer: *Buffer) {
+    if buffer.content_loaded || !buffer.has_file || !buffer.file.full_path return;
+
+    success, buffer_data := load_buffer_data_from_file(buffer.file.full_path);
+    if !success {
+        buffer.content_loaded = true;
+        return;
+    }
+
+    // Keep the existing buffer.file intact so any views remain valid.
+    free(buffer_data.file.full_path);
+    buffer_data.file = .{};
+
+    lock(*buffer.content_lock);
+    lock(*buffer.metadata_lock);
+
+    if !buffer.content_loaded {
+        buffer.bytes            = buffer_data.bytes;
+        buffer.line_starts      = buffer_data.line_starts;
+        buffer.tokens           = buffer_data.tokens;
+        buffer.regions          = buffer_data.regions;
+        buffer.file_identity    = buffer_data.file_identity;
+        buffer.mod_info         = buffer_data.mod_info;
+        buffer.hash             = buffer_data.hash;
+        buffer.crlf             = buffer_data.crlf;
+        buffer.readonly         = buffer_data.readonly;
+        buffer.binary           = buffer_data.binary;
+        buffer.lang             = buffer_data.lang;
+        buffer.needs_tokenizing = buffer_data.needs_tokenizing;
+        buffer.content_loaded   = true;
+        buffer.content_revision += 1;
+        buffer_data = .{};
+    }
+
+    unlock(*buffer.metadata_lock);
+    unlock(*buffer.content_lock);
+
+    if buffer_data.bytes.data || buffer_data.line_starts.data {
+        free_buffer_data(*buffer_data);
+    }
+}
+
+read_file_text_into_scratch :: (path: string, scratch: *[..] u8, strip_crlf := true) -> ok: bool, text: string {
+    #if OS == .LINUX {
+        P :: #import "POSIX";
+        fd := P.open(temp_c_string(path), P.O_RDONLY);
+        if fd < 0 return false, "";
+        defer P.close(fd);
+
+        st: P.stat_t;
+        if P.fstat(fd, *st) != 0 || !P.S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > MAX_BUFFER_SIZE return false, "";
+        if scratch.allocated < st.st_size then array_reserve(scratch, st.st_size);
+
+        total_read: s64 = 0;
+        while total_read < st.st_size {
+            n := P.read(fd, scratch.data + total_read, cast(u64) (st.st_size - total_read));
+            if n > 0 { total_read += n; continue; }
+            if n == 0 break;
+            if P.errno() != P.EINTR return false, "";
+        }
+        scratch.count = total_read;
+    } else {
+        data, ok := read_entire_file(path);
+        if !ok return false, "";
+        defer free(data);
+        if data.count <= 0 || data.count > MAX_BUFFER_SIZE return false, "";
+        array_resize(scratch, data.count, initialize = false);
+        focus_memcpy(scratch.data, data.data, data.count);
+    }
+
+    if is_file_binary(string.{ count = scratch.count, data = scratch.data }) return false, "";
+    if strip_crlf {
+        view := cast([] u8) scratch.*;
+        remove_crlf_in_place(*view);
+        scratch.count = view.count;
+    }
+    return true, string.{ count = scratch.count, data = scratch.data };
+}
+
 publish_prepared_buffer :: (buffer_data: *Buffer_Data) -> Buffer_Id {
     buffer_id, buffer := register_new_buffer();
-    table_add(*buffers_table, copy_string(buffer_data.file.full_path), buffer_id);
+    buffers_table_set(buffer, buffer_data.file.full_path);
     buffer.data = buffer_data;
     buffer_data.* = .{};
 
     // These values will be overwritten later if `detect_intentation` is true
     buffer.indentation.type = get_default_indent_using(buffer);
     buffer.indentation.size = 0;
-
-    if buffer.lang == .Jai then refresh_jai_definition_index(buffer);
-    if buffer.lang == .C   then refresh_c_definition_index(buffer);
 
     return buffer.id;
 }
@@ -1350,6 +1573,15 @@ replace_buffer_data :: (buffer: *Buffer, buffer_data: Buffer_Data) {
     assert(buffer.has_file && buffer.file.full_path);
     assert(buffer_data.has_file);
     assert(platform_path_equals(buffer.file.full_path, buffer_data.file.full_path));
+
+    if !buffer.content_loaded {
+        if buffer.deleted {
+            buffer.deleted = false;
+            finder.need_to_refresh_results = true;
+            open_file_dialog_invalidate_buffer(buffer);
+        }
+        return;
+    }
 
     if buffer_data.readonly && !buffer_data.binary {
         log_error("%\n", to_string(buffer_data.bytes));
@@ -1392,7 +1624,10 @@ replace_buffer_data :: (buffer: *Buffer, buffer_data: Buffer_Data) {
 
 find_or_create_buffer :: (path: string) -> buffer_id: Buffer_Id, created: bool {
     found_buffer, buffer_id := table_find(*buffers_table, path);
-    if found_buffer return buffer_id, false;
+    if found_buffer {
+        ensure_buffer_loaded(get_buffer(buffer_id));
+        return buffer_id, false;
+    }
 
     loaded, buffer_data := load_buffer_data_from_file(path);
     if !loaded return -1, false;
@@ -1759,6 +1994,16 @@ reload_from_disk :: (buffer_id: Buffer_Id, force := false, show_user_messages :=
     buffer := get_buffer(buffer_id);
     assert(buffer.has_file && buffer.file.full_path);
 
+    if !buffer.content_loaded {
+        ensure_buffer_loaded(buffer);
+        if buffer.deleted {
+            buffer.deleted = false;
+            finder.need_to_refresh_results = true;
+            open_file_dialog_invalidate_buffer(buffer);
+        }
+        return true;
+    }
+
     path := buffer.file.full_path;
 
     file_contents_str, success := read_entire_file(path);
@@ -1958,7 +2203,7 @@ unsaved_buffers_exist :: () -> bool {
 }
 
 is_unsaved :: (buffer: Buffer) -> bool {
-    if buffer.readonly || buffer.internal return false;
+    if !buffer.content_loaded || buffer.readonly || buffer.internal return false;
     if buffer.modified return true;
     return (buffer.dirty || buffer.was_dirty_during_frame) && buffer.hash != calculate_hash(to_view(buffer.bytes));
 }
@@ -2145,6 +2390,7 @@ Buffer_Data :: struct {
 
     // TODO: put into enum_flags
     has_file               := false;  // a buffer might not have a corresponding file
+    content_loaded         := true;   // hollow workspace buffers load file bytes on demand
     dirty                  := false;
     was_dirty_during_frame := false;
     modified               := false;
@@ -2172,6 +2418,7 @@ Buffer_Data :: struct {
 
 Buffer :: struct {
     id: Buffer_Id = -1;
+    buffers_table_key: string;
 
     using #as data: Buffer_Data;
 

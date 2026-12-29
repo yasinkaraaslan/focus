@@ -132,8 +132,13 @@ Git_Token :: struct {
 }
 
 Git_Ignore_Rule :: struct {
+    Fast_Kind :: enum u8 { NONE; LITERAL; SINGLE_STAR; SINGLE_GLOBSTAR; }
+
     pattern: string;
     tokens: [..] Git_Token;
+    fast_kind: Fast_Kind = .NONE;
+    fast_prefix: string;
+    fast_suffix: string;
     directory_only: bool;
     basename_only: bool;
     negate: bool;
@@ -254,8 +259,42 @@ compile_git_ignore_rule :: (input: string, line_number: s64) -> Git_Ignore_Rule,
         }
         i += 1;
     }
+
+    if rule.valid {
+        classify_git_ignore_fast_rule(*rule);
+    }
     return rule, true;
 }
+
+#scope_file
+build_literal_from_tokens :: (tokens: [] Git_Token) -> string {
+    if !tokens return "";
+    buf := cast(*u8) alloc(tokens.count);
+    for tokens  buf[it_index] = it.byte;
+    return string.{ count = tokens.count, data = buf };
+}
+
+classify_git_ignore_fast_rule :: (rule: *Git_Ignore_Rule) {
+    tokens := rule.tokens;
+    if !tokens return;
+
+    wild_idx := -1;
+    for tok, idx : tokens {
+        if tok.kind == .LITERAL continue;
+        if wild_idx >= 0 return;  // more than one wildcard: fall back to DP
+        wild_idx = idx;
+    }
+
+    if wild_idx < 0 {
+        rule.fast_kind   = .LITERAL;
+        rule.fast_prefix = build_literal_from_tokens(tokens);
+    } else if tokens[wild_idx].kind == .STAR || tokens[wild_idx].kind == .GLOBSTAR {
+        rule.fast_kind   = ifx tokens[wild_idx].kind == .STAR then .SINGLE_STAR else .SINGLE_GLOBSTAR;
+        rule.fast_prefix = build_literal_from_tokens(array_view(tokens, 0, wild_idx));
+        rule.fast_suffix = build_literal_from_tokens(array_view(tokens, wild_idx + 1, tokens.count - wild_idx - 1));
+    }
+}
+#scope_export
 
 git_named_class_matches :: (name: string, c: u8) -> bool {
     alpha := (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z");
@@ -314,6 +353,16 @@ git_class_matches :: (input: string, c: u8) -> bool {
 // for adversarial wildcard patterns. Two rows keep scratch space linear.
 git_tokens_match :: (path: string, rule: Git_Ignore_Rule) -> bool {
     if !rule.valid return false;
+
+    if rule.fast_kind != .NONE {
+        if rule.fast_kind == .LITERAL return path == rule.fast_prefix;
+        if path.count < rule.fast_prefix.count + rule.fast_suffix.count return false;
+        if !begins_with(path, rule.fast_prefix) || !ends_with(path, rule.fast_suffix) return false;
+        if rule.fast_kind == .SINGLE_GLOBSTAR return true;
+        mid := slice(path, rule.fast_prefix.count, path.count - rule.fast_prefix.count - rule.fast_suffix.count);
+        return find_index_from_left(mid, #char "/") < 0;
+    }
+
     width := path.count + 1;
     next := NewArray(width, bool,, temp);
     row := NewArray(width, bool,, temp);
@@ -391,13 +440,15 @@ evaluate_git_chain :: (dir: *Git_Ignore_Directory, path: string, is_dir: bool) -
 
     result: Filter_Result;
     if dir.parent result = evaluate_git_chain(dir.parent, path, is_dir);
+    if !dir.rules return result;
+
     relative := advance(path, dir.path.count);
     relative = trim_left(relative, "/");
+    base := filter_basename(relative);
 
     for rule : dir.rules {
         if rule.directory_only && !is_dir continue;
-        candidate := relative;
-        if rule.basename_only candidate = filter_basename(candidate);
+        candidate := ifx rule.basename_only then base else relative;
         if git_tokens_match(candidate, rule) {
             result = .{!rule.negate, false, .GITIGNORE, dir.source, rule.line};
         }

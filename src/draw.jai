@@ -1036,19 +1036,24 @@ draw_editor :: (editor_id: Editor_Id, main_area: Rect, ui_id: Ui_Id, pane: *Edit
                 selected_text := get_selected_text_all_cursors(editor, buffer);
                 if selected_text.count > 2 && !is_all_whitespace(selected_text) {
                     search_func: (s: string, substring: string, start_index := 0) -> s64;
-                    search_func = ifx editor.search_whole_words then find_index_from_left_whole_word else find_index_from_left;
+                    search_func = ifx editor.search_whole_words then find_index_from_left_whole_word else fast_find_index_from_left;
                     buffer_str := to_string(buffer.bytes);
 
                     cursor_offsets: [..] s32;
                     cursor_offsets.allocator = temp;
                     for editor.cursors  array_add(*cursor_offsets, min(it.pos, it.sel));
+                    quick_sort(cursor_offsets, (a, b) => cast(s64) a - cast(s64) b);
 
+                    cursor_idx := 0;
                     offset := 0;
                     while true {
                         offset = search_func(buffer_str, selected_text, start_index = offset);
                         if offset < 0 break;
 
-                        if !array_find(cursor_offsets, cast(s32) offset) {  // @Speed: slow when many cursors
+                        while cursor_idx < cursor_offsets.count && cursor_offsets[cursor_idx] < cast(s32) offset {
+                            cursor_idx += 1;
+                        }
+                        if cursor_idx >= cursor_offsets.count || cursor_offsets[cursor_idx] != cast(s32) offset {
                             highlight := add(*editor.highlights);
                             highlight.offset = cast(s32) offset;
                             highlight.count  = cast(s32) selected_text.count;
@@ -3319,6 +3324,8 @@ draw_finder :: () {
             entry_rect := get_list_entry_rect(files_rect, entry_height, entry_index, scroll_y);
 
             buffer := get_buffer(entry.buffer_id);
+            ensure_buffer_loaded(buffer);
+            if buffer_needs_tokenizing(buffer) then retokenize(buffer);
             tab_size := get_buffer_tab_size(buffer);
 
             // Highlight the entry into the scope color the match is in
@@ -3362,8 +3369,6 @@ draw_finder :: () {
             // Line number
             width := cast(float) Simp.prepare_text(get_font(.ui_small), tprint("%", line_num + 1));
             Simp.draw_prepared_text(get_font(.ui_small), xx (line_num_x + line_num_col_width - width), xx pen.y, color = xx Color.UI_DIM);
-
-            if max_code_chars > 0 && buffer_needs_tokenizing(buffer) then retokenize(buffer);
 
             // Draw code line
             pen.x = text_x;

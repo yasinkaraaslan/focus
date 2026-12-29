@@ -456,6 +456,12 @@ rebuild_entries :: () {
                         find_index_from_left(query, #char "/")  < 0 &&
                         find_index_from_left(query, #char "\\") < 0;
 
+    recent_buffer_ranks: Table(Buffer_Id, int);
+    if !use_search_score && most_recent_buffers {
+        recent_buffer_ranks.allocator = temp;
+        for id, idx : most_recent_buffers  table_set(*recent_buffer_ranks, id, most_recent_buffers.count - idx);
+    }
+
     maybe_add_a_buffer_entry :: (buffer: Buffer) #expand {
         // @MEMORY SAFETY: if we ever delete buffers from open_buffers and free memory, this will have to copy everything!
         if (buffer.deleted && !buffer.modified) || buffer.internal continue;
@@ -491,13 +497,7 @@ rebuild_entries :: () {
         }
 
         // Sort open editors on top
-        // @speed: could become slow if too many open buffers
-        _, most_recent_buffer_index := array_find(most_recent_buffers, buffer.id);
-        if most_recent_buffer_index >= 0 {
-            most_recent_buffer_index = most_recent_buffers.count - most_recent_buffer_index;
-        } else {
-            most_recent_buffer_index = 0;
-        }
+        _, most_recent_buffer_index := table_find(*recent_buffer_ranks, buffer.id);
 
         member_order := min(buffer.file.workspace_member_index.(int) + 1, 63);
 
