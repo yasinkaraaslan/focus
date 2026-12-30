@@ -163,6 +163,7 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
             // Actions which close the search bar
             case .choose_language_syntax;           close_search_bar(editor);
             case .go_to_definition;                 close_search_bar(editor);
+            case .go_to_definition_in_side_pane;    close_search_bar(editor);
 
             // Actions which don't close the search bar
             case .indentation_detect_from_file_contents;
@@ -175,10 +176,10 @@ active_editor_handle_event :: (editor: *Editor, buffer: *Buffer, event: Input.Ev
         }
     }
 
-    if action == .go_to_definition {
+    if action == .go_to_definition || action == .go_to_definition_in_side_pane {
         if active_global_widget != .editors return false;
         if word_complete.active then word_complete_abort();
-        go_to_definition(editor, buffer);
+        go_to_definition(editor, buffer, ifx action == .go_to_definition_in_side_pane then .on_the_side else .in_place);
         return true;
     }
 

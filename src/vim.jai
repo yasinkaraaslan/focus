@@ -256,10 +256,10 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
     redraw_requested = true;
 
     // This may reallocate open_editors. Dispatch it before installing cursor cleanup.
-    if prefix == #char "g" && char == #char "d" && !pending && mode == .Normal {
+    if prefix == #char "g" && (char == #char "d" || char == #char "D") && !pending && mode == .Normal {
         vim_clear_command(editor);
         repeat.recording = false;
-        vim_action(editor, buffer, .go_to_definition);
+        vim_action(editor, buffer, ifx char == #char "D" then .go_to_definition_in_side_pane else .go_to_definition);
         return;
     }
 

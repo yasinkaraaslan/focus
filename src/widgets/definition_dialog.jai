@@ -1,4 +1,4 @@
-go_to_definition :: (editor: *Editor, buffer: *Buffer) {
+go_to_definition :: (editor: *Editor, buffer: *Buffer, placement: Editor_Placement = .in_place) {
     if buffer.lang != .Jai && buffer.lang != .C {
         add_user_warning("Go to definition is available for Jai and C files.", dismiss_in_seconds = 3);
         return;
@@ -45,10 +45,11 @@ go_to_definition :: (editor: *Editor, buffer: *Buffer) {
     }
 
     if candidates.count == 1 {
-        jump_to_definition(candidates[0], .in_place);
+        jump_to_definition(candidates[0], placement);
     } else {
         array_reset_keeping_memory(*definition_dialog.candidates);
         array_add(*definition_dialog.candidates, ..candidates);
+        definition_dialog.default_placement = placement;
         show_dialog(*definition_dialog);
     }
 }
@@ -108,6 +109,7 @@ Definition_Dialog :: struct {
     generic_dialog.refresh_entries = refresh_definition_entries;
     generic_dialog.open_entry = open_selected_definition;
     candidates: [..] Definition_Location;
+    default_placement: Editor_Placement;  // where plain Enter opens the definition
 }
 
 Definition_Entry :: struct {
@@ -179,7 +181,7 @@ open_selected_definition :: (placement: Editor_Placement) {
 
     location := filtered[selected].location;
     hide_dialog(definition_dialog);
-    jump_to_definition(location, placement);
+    jump_to_definition(location, ifx placement == .in_place then default_placement else placement);
 }
 
 jump_to_definition :: (location: Definition_Location, placement: Editor_Placement) {
