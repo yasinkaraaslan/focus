@@ -275,6 +275,7 @@ show_build_panel :: () {
         case .finder;                           #through;
         case .go_to_line_dialog;                #through;
         case .definition_dialog;                #through;
+        case .man_page_dialog;                  #through;
         case .switch_to_project_dialog;         #through;
         case .create_new_project_dialog;        #through;
         case .theme_dialog;                     #through;

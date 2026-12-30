@@ -26,6 +26,7 @@ init_color_preview :: () {
             case .Plain_Text;           #through;
             case .Focus_Config;         #through;
             case .Focus_Theme;          #through;
+            case .Man_Page;             #through;
             case .Focus_Build_Panel;
                 remove it;
         }
@@ -369,6 +370,7 @@ get_language_sample_text :: (lang: Buffer.Lang) -> string {
         case .Plain_Text;        #through;
         case .Focus_Config;      #through;
         case .Focus_Theme;       #through;
+        case .Man_Page;          #through;
         case .Focus_Build_Panel;
             panic("Attempted to get a sample for an unsupported buffer language %. This is a bug.", lang);
     }

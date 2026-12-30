@@ -232,6 +232,7 @@ main :: () {
                 case .delete_file_dialog;           handled = dialog_handle_event(*delete_file_dialog, event);
                 case .go_to_line_dialog;            handled = go_to_line_dialog_handle_event(event);
                 case .definition_dialog;            handled = dialog_handle_event(*definition_dialog, event);
+                case .man_page_dialog;              handled = man_page_dialog_handle_event(event);
                 case .switch_to_project_dialog;     handled = switch_to_project_dialog_handle_event(event);
                 case .create_new_project_dialog;    handled = create_new_project_dialog_handle_event(event);
                 case .unsaved_buffers_dialog;       handled = dialog_handle_event(*unsaved_buffers_dialog, event);
@@ -281,6 +282,7 @@ main :: () {
         }
 
         build_system_update();
+        update_man_pages();
         maybe_revert_temporary_theme();
         adjust_viewports_for_line_height_change(*previous_line_height);
         refresh_open_buffers();
@@ -369,6 +371,7 @@ handle_common_editor_action :: (action: Action_Editors, placement: Editor_Placem
         case .show_troubleshooting_information;                 editors_show_troubleshooting_info(placement);       return true;
 
         case .go_to_line;                                       show_go_to_line_dialog();                           return true;
+        case .open_man_page;                                    show_man_page_dialog();                            return true;
         case .create_new_file;                                  editors_create_new_file(placement);                 return true;
         case .create_new_file_in_side_pane;                     editors_create_new_file(.on_the_side);              return true;
 
@@ -944,6 +947,7 @@ Active_Global_Widget :: enum {
     delete_file_dialog;
     go_to_line_dialog;
     definition_dialog;
+    man_page_dialog;
     commands_dialog;
     switch_to_project_dialog;
     create_new_project_dialog;
@@ -989,6 +993,7 @@ focus_allocator: Allocator;
 #load "layout.jai";
 #load "editors.jai";
 #load "vim.jai";
+#load "man.jai";
 #load "buffer.jai";
 #load "build_system.jai";
 #load "draw.jai";
@@ -1030,6 +1035,7 @@ focus_allocator: Allocator;
 #load "widgets/delete_file_dialog.jai";
 #load "widgets/go_to_line_dialog.jai";
 #load "widgets/definition_dialog.jai";
+#load "widgets/man_page_dialog.jai";
 #load "widgets/finder.jai";
 #load "widgets/unsaved_buffers.jai";
 #load "widgets/commands.jai";
@@ -1059,6 +1065,7 @@ focus_allocator: Allocator;
 #load "langs/java.jai";
 #load "langs/vala.jai";
 #load "langs/makefile.jai";
+#load "langs/man_page.jai";
 #load "langs/js.jai";
 #load "langs/json.jai";
 #load "langs/toml.jai";

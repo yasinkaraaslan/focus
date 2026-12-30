@@ -72,7 +72,7 @@ get_available_language_list :: () -> [] Language {  // to be run once at compile
     lang_values := enum_values_as_enum(Buffer.Lang);
 
     for lang_names {
-        if equal_nocase(it, "focus_build_panel") continue;  // filter out "internal" languages
+        if is_internal_lang(it) continue;
         array_add(*languages, .{name = replace(it, "_", " "), value = lang_values[it_index]});
     }
 

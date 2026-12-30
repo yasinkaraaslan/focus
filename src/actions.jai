@@ -56,6 +56,7 @@ ACTIONS_COMMON :: string.[
     "search_in_buffer_dropdown_mode",
     "search_in_workspace",
     "go_to_line",
+    "open_man_page",
 
     "open_file_by_name",
     "navigate_to_file",

@@ -57,6 +57,7 @@ draw_frame :: () {
         case .commands_dialog;                  draw_commands_dialog();
         case .theme_dialog;                     draw_theme_dialog();
         case .language_dialog;                  draw_language_dialog();
+        case .man_page_dialog;                  draw_man_page_dialog(active_editor_rect);
         case .definition_dialog;                draw_generic_choice_dialog(*definition_dialog, Ui_Id.definition_dialog, " Go to definition");
         case .kill_running_command_dialog;      draw_kill_running_command_dialog();
     }
@@ -3423,12 +3424,21 @@ draw_finder :: () {
 }
 
 draw_go_to_line_dialog :: (active_editor_rect: Rect) {
+    color := ifx go_to_line_dialog.input_is_valid then Color.UI_DEFAULT else Color.UI_ERROR;
+    draw_small_input_dialog(*go_to_line_dialog.input, active_editor_rect, "Go to line", " line number", color);
+}
+
+draw_man_page_dialog :: (active_editor_rect: Rect) {
+    draw_small_input_dialog(*man_page_dialog.input, active_editor_rect, "Open man page", " printf, 3 printf, git commit", Color.UI_DEFAULT);
+}
+
+draw_small_input_dialog :: (input: *Text_Input, active_editor_rect: Rect, title: string, label: string, color: Color) {
     input_id := get_ui_id_from_loc();
 
     margin  := floor(8 * dpi_scale);
     padding := floor(4 * dpi_scale);
 
-    label_width := cast(float) Simp.prepare_text(get_font(.ui), "Go to line");
+    label_width := cast(float) Simp.prepare_text(get_font(.ui), title);
     width  := max(active_editor_rect.w * 0.5, 6 * get_char_x_advance() + 2 * (margin + padding + 1));
     height := get_font_line_height(.ui) + 2 * (margin + padding + 1);
 
@@ -3451,8 +3461,7 @@ draw_go_to_line_dialog :: (active_editor_rect: Rect) {
     };
     Simp.draw_prepared_text(get_font(.ui), xx pen.x, xx pen.y, color = xx Color.UI_DEFAULT);
 
-    color := ifx go_to_line_dialog.input_is_valid then Color.UI_DEFAULT else Color.UI_ERROR;
-    draw_text_input(*go_to_line_dialog.input, input_rect, ui_id = input_id, active = true, label = " line number", color = color);
+    draw_text_input(input, input_rect, ui_id = input_id, active = true, label = label, color = color);
 }
 
 get_cursor_screen_pos :: (text_origin: Vector2, coords: Coords) -> Vector2 {

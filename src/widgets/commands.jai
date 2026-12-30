@@ -163,6 +163,7 @@ base_commands := #run -> [] Command {
 
         cmd( "Go To Line",                                      .go_to_line,                                        .Single ),
         cmd( "Go To Definition",                                .go_to_definition,                                  .Single ),
+        cmd( "Open Man Page",                                   .open_man_page,                                     .None   ),
 
         cmd( "Move Up",                                         .move_up,                                           .Single ),
         cmd( "Move Up Fast",                                    .move_up_fast,                                      .Single ),

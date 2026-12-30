@@ -490,6 +490,20 @@ vim_handle_char :: (editor: *Editor, buffer: *Buffer, char: u32) {
         case #char "p";
             vim_paste(editor, buffer, times);
 
+        case #char "K";
+            section := ifx explicit_count then times else cast(s32) 0;
+            cursor  := get_main_cursor(editor);
+            if mode == .Visual {
+                selected := cursor;
+                vim_visual_range(*selected, buffer, visual_line, #char "y");
+                text := get_range_as_string(buffer, get_selection(selected));
+                mode = .Normal;
+                visual_line = false;
+                man_open_page_from_text(text, section, buffer.lang);
+            } else {
+                man_open_page_under_cursor(buffer, cursor.pos, section);
+            }
+
         case #char "u";
             new_edit_group(buffer, editor);
             for 1..times { vim_action(editor, buffer, .undo); }

@@ -2139,6 +2139,7 @@ free_buffer_data :: (using buffer_data: *Buffer_Data) {
     free(regions);
 
     if has_file && file.full_path then free(file.full_path);
+    if lang == .Man_Page then free(file.name);
 
     free_buffer_extra(extra);
 
@@ -2152,6 +2153,9 @@ free_buffer_extra :: (extra: *Buffer.Extra) {
             config_extra := cast(*Focus_Config_Extra) extra;
             free(config_extra.active_theme);
             array_free(config_extra.parsed_colors);
+        case .man_page;
+            man_extra := cast(*Man_Page_Extra) extra;
+            array_free(man_extra.styles);
     }
     free(extra);
 }
@@ -2254,15 +2258,21 @@ get_tokenize_function :: (lang: Buffer.Lang) -> Tokenize_Function {
         case .Ini;                  return tokenize_ini;
         case .Focus_Config;         return tokenize_focus_config;
         case .Focus_Theme;          return tokenize_focus_config;
+        case .Man_Page;             return tokenize_man_page;
         case .Focus_Build_Panel;    return null;
         case .Plain_Text;           return null;
     }
 }
 
+// These are only assigned to the buffers we create ourselves, so the user can't choose them
+is_internal_lang :: (name: string) -> bool {
+    return equal_nocase(name, "focus_build_panel") || equal_nocase(name, "man_page");
+}
+
 get_supported_buffer_langs_lowercase :: () -> [] string /* intended to be run at compile time */ {
     lang_names: [..] string;
     for enum_names(Buffer.Lang) {
-        if equal_nocase(it, "focus_build_panel") continue;  // filter out "internal" languages
+        if is_internal_lang(it) continue;
         array_add(*lang_names, to_lower_copy(it));
     }
     quick_sort(lang_names, compare_strings);
@@ -2447,7 +2457,7 @@ Buffer :: struct {
         type: Extra_Type;
         // ...
     }
-    Extra_Type :: enum { focus_config; }
+    Extra_Type :: enum { focus_config; man_page; }
 
     Mod_Info :: struct {
         last_modtime: s64;
@@ -2535,6 +2545,7 @@ Buffer :: struct {
         Focus_Build_Panel;  // a fake lang to be assigned to the build panel instead of Plain_Text so that its tokens are preserved
         Vala;
         Makefile;
+        Man_Page;  // formatted `man` output, only used for the buffers we open ourselves
     };
 }
 
@@ -2546,6 +2557,13 @@ Focus_Config_Extra :: struct {
     parsed_colors: [] Parsed_Color;
     colors_section_start := -1;
     colors_section_end   := -1;
+}
+
+Man_Page_Extra :: struct {
+    using #as base: Buffer.Extra;
+    base.type = .man_page;
+
+    styles: [] Man_Style;  // one per byte
 }
 
 Cursor :: struct {

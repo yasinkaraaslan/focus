@@ -2196,6 +2196,18 @@ action_go_to_previous_buffer :: (event: *Input.Event) {
     if event then activate_show_pane_editors_action(event.modifier_flags, editors.active_pane);
 }
 
+// The rect of the pane where a buffer would be opened, even if it hasn't been split off yet
+editors_get_future_pane_rect :: (placement: Editor_Placement) -> Rect {
+    rect := get_pane_rect(editors.active_pane);
+    if editors_get_layout() == .None return rect;
+
+    pane := get_adjacent_editor_pane(editors.active_pane, placement);
+    if pane return get_pane_rect(pane);
+
+    if placement == .top || placement == .bottom then rect.h /= 2; else rect.w /= 2;
+    return rect;
+}
+
 action_cursor_go_back :: () {
     moved, editor_id, prev_cursor := move_back_in_cursor_history();
     if moved then history_reopen_editor_and_set_cursor(editor_id, prev_cursor);
@@ -4607,6 +4619,7 @@ toggle_comment :: (editor: *Editor, buffer: *Buffer, is_fallback := false) {
         case .Plain_Text;        #through;
         case .Todo;              #through;
         case .Diff;              #through;
+        case .Man_Page;          #through;
         case .Focus_Build_Panel;
             return;
     }
@@ -4847,6 +4860,7 @@ toggle_block_comment :: (editor: *Editor, buffer: *Buffer, is_fallback := false)
         case .Plain_Text;        #through;
         case .Todo;              #through;
         case .Diff;              #through;
+        case .Man_Page;          #through;
         case .Focus_Build_Panel;
             return;
     }
