@@ -501,7 +501,10 @@ load_configs_and_start_session :: (args: [] string) {
     files_from_args.allocator = temp;
 
     args := focus_executable_args;
+    explicit_project_arg := false;
+
     if args.count == 3 && args[1] == "-project" {
+        explicit_project_arg = true;
         // - `focus -project "Project Name"` or `focus -project <path/to/project>` will load a project. No other arguments are allowed.
         project := args[2];
         if ends_with_nocase(project, ".focus-config") {
@@ -514,9 +517,12 @@ load_configs_and_start_session :: (args: [] string) {
     } else if args.count >= 2 {
         // - `focus <path1> <path2> ...` will open files or add directories to the workspace
         for path : array_view(args, 1, args.count - 1) {
+            if !path continue;
+
             is_dir, success := is_directory(path);
             if success && is_dir {
                 dir := trim_right(path, "\\/");
+                if !dir then dir = path;
 
                 // If we passed a dir in and it has a .focus-config file in it, load it as a project
                 potential_config_path := find_focus_config_file_in_directory(dir);
@@ -524,7 +530,13 @@ load_configs_and_start_session :: (args: [] string) {
                     project_config_path = potential_config_path;
                     project_config_source = "it's a .focus-config file in a directory passed in as an argument";
                 } else {
-                    array_add(*dirs_from_args, dir);
+                    matched_project := ifx !project_config_path then find_project_config_for_path(dir) else "";
+                    if matched_project {
+                        project_config_path = matched_project;
+                        project_config_source = "it's a saved project matching a directory passed in as an argument";
+                    } else {
+                        array_add(*dirs_from_args, dir);
+                    }
                 }
             } else if path == "-project" {
                 add_user_error("The '-project' command line argument is used incorrectly.\nCorrect usage: focus -project <project name or path>.\nNo other arguments are allowed in this case.");
@@ -536,11 +548,39 @@ load_configs_and_start_session :: (args: [] string) {
         }
     }
 
+    // If only files were passed (no project or directory), try matching a saved project containing one of those files
+    if !project_config_path && !dirs_from_args && files_from_args {
+        for path : files_from_args {
+            file_path := path;
+            if !file_exists(file_path) {
+                found_colon, file, line_str := split_from_right(path, ":",, temp);
+                if found_colon {
+                    line, ok := parse_int(*line_str);
+                    if ok && line >= 0 && file_exists(file) && !is_directory(file) {
+                        file_path = file;
+                    }
+                }
+            }
+            if file_exists(file_path) {
+                matched_project := find_project_config_for_path(file_path);
+                if matched_project {
+                    project_config_path = matched_project;
+                    project_config_source = "it's a saved project matching a file passed in as an argument";
+                    break;
+                }
+            }
+        }
+    }
+
     // Start a session
     if args.count == 1 {  // no arguments passed to the editor
         session = maybe_load_previous_session();
+    } else {
+        session = start_fresh_session();
+    }
 
-        // Maybe load most recent project
+    // Maybe load most recent project if no project or workspace directory was specified
+    if !explicit_project_arg && !project_config_path && !dirs_from_args {
         if loaded_global_config.parsed_config.settings.load_most_recent_project_on_start {
             most_recent_projects := get_most_recent_projects();
             if most_recent_projects {
@@ -548,8 +588,6 @@ load_configs_and_start_session :: (args: [] string) {
                 project_config_source = "it's the most recent project and 'load_most_recent_project_on_start' is set in the global config";
             }
         }
-    } else {
-        session = start_fresh_session();
     }
 
     // Load project config, if present
